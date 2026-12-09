@@ -218,18 +218,11 @@ local State = {
 
 	-- Cached by collector so RenderStepped never walks the DataModel tree
 	shooterPart = nil,
-	shooterTurrets = nil,      -- Array of main battery turret parts when driving a ship
-	shooterAATurrets = nil,    -- Array of GunType="AA" turret parts when driving a ship
-	shipTurretsById = nil,     -- [id] = { id, origin, rotPart, isAA, occObj, occupiedByOther, prevDot, prevY, moveScore, lastMoveTime }
-	activeShipTurretId = nil,  -- Sticky ID of the active turret within the current gun group
-	lastShipIsAA = nil,        -- Detects Main <-> AA switch to immediately reset active turret tracking
-	lastTurretOccPoll = 0,     -- Throttles per-turret Occupant reads (~4 Hz instead of every frame)
-	shipGunNumObj = nil,       -- Cached Ship.GunNum IntValue
-	shipGunNumInit = nil,      -- Initial Ship.GunNum value when entering ship
-	shipChangeGunBtn = nil,    -- Cached PlayerGui.ScreenGui.InfoFrame.ChangeGun TextButton
-	shipChangeGunInitText = nil, -- Initial ChangeGun.Text when entering ship (Main Guns)
-	shipVehAddr = nil,         -- Tracks which ship we entered so init values reset on new ship
-	shipVehName = nil,         -- Cached ship name for live Turret #N HUD label
+	shipDriverMainTurret = nil, -- Driver's main turret (GunNum == 0; seatless non-AA turret, e.g. Battleship ID 5 / Carrier ID 4)
+	shipTurretsById = nil,     -- [id] = { id, origin, isAA, hasSeat } (GunNum >= 1 maps 1:1 to Turret.ID)
+	shipGunNumObj = nil,       -- Cached Ship.GunNum IntValue (0 = Main Cannon, 1..3 = AA Turret ID 1..3)
+	shipVehAddr = nil,         -- Tracks which ship we are driving
+	shipVehName = nil,         -- Cached ship name for HUD label
 	planeVehAddr = nil,        -- Tracks which plane we are piloting (for Left/Right weapon toggle)
 	planeVehName = nil,        -- "Bomber" | "Torpedo Bomber" | "Large Bomber"
 	planeModeIdx = 1,          -- 1 = Plane Cannon, 2 = CCIP Bomb (or Torpedo on Torpedo Bomber)
@@ -773,7 +766,6 @@ local VEHICLE_KINDS = {
 }
 
 local function readVal(o) return o.Value end
-local function readTextProp(o) return o.Text end
 local function readSitProp(h) return h.Sit end
 
 local function safeReadVal(o)
@@ -782,27 +774,12 @@ local function safeReadVal(o)
 	return ok and v or nil
 end
 
-local function safeReadText(o)
-	if not o then return nil end
-	local ok, txt = pcall(readTextProp, o)
-	if ok and type(txt) == "string" then return txt end
-	return nil
-end
-
 local function isPlayerSeated(char)
 	if not char then return false end
 	local hum = char:FindFirstChildOfClass("Humanoid")
 	if not hum then return false end
 	local ok, sit = pcall(readSitProp, hum)
 	return ok and sit == true
-end
-
-local function findChangeGunButton()
-	if not LocalPlayer then return nil end
-	local pg = LocalPlayer:FindFirstChild("PlayerGui")
-	local sg = pg and pg:FindFirstChild("ScreenGui")
-	local inf = sg and sg:FindFirstChild("InfoFrame")
-	return inf and inf:FindFirstChild("ChangeGun") or nil
 end
 
 local function getTurretOriginPart(t)
@@ -820,7 +797,6 @@ local function getTurretOriginPart(t)
 			return c
 		end
 	end
-	-- Check 1 level deeper inside nested turret sub-models (e.g. Turret.BarrelModel.Part)
 	for i = 1, #children do
 		local c = children[i]
 		if isModel(c) then
@@ -835,36 +811,6 @@ local function getTurretOriginPart(t)
 	return nil
 end
 
-local function getTurretRotatingPart(t, fallbackOrigin)
-	-- Prefer moving barrel/head/gun parts over stationary BaseCol/Base/Seat
-	local names = { "Barrel", "Gun", "Head", "TurretHead", "Cannon", "Main", "Mesh" }
-	for i = 1, #names do
-		local p = t:FindFirstChild(names[i])
-		if p and isBasePart(p) then
-			return p
-		end
-	end
-	local children = t:GetChildren()
-	for i = 1, #children do
-		local c = children[i]
-		if isBasePart(c) and c.Name ~= "BaseCol" and c.Name ~= "Base" and not isSeat(c) then
-			return c
-		end
-	end
-	for i = 1, #children do
-		local c = children[i]
-		if isModel(c) then
-			local sub = c:GetChildren()
-			for j = 1, #sub do
-				if isBasePart(sub[j]) and sub[j].Name ~= "BaseCol" and sub[j].Name ~= "Base" then
-					return sub[j]
-				end
-			end
-		end
-	end
-	return fallbackOrigin
-end
-
 local function readValueObj(parent, childName)
 	local obj = parent:FindFirstChild(childName)
 	if not obj then return nil end
@@ -872,10 +818,18 @@ local function readValueObj(parent, childName)
 	return ok and val or nil
 end
 
+-- GunType = "AA" lives on Turret.SBTurretSeat (checked on both Turret and SBTurretSeat)
 local function isAATurretModel(t)
 	local gunType = readValueObj(t, "GunType")
 	if type(gunType) == "string" and string.upper(gunType) == "AA" then
 		return true
+	end
+	local seat = t:FindFirstChild("SBTurretSeat")
+	if seat then
+		local seatGunType = readValueObj(seat, "GunType")
+		if type(seatGunType) == "string" and string.upper(seatGunType) == "AA" then
+			return true
+		end
 	end
 	return false
 end
@@ -933,11 +887,9 @@ local function collectFrameData()
 	local myVehicleAddr = nil
 	local myVehicleMain = nil
 	local mySeat = nil
-	local myMainTurrets = nil
-	local myAATurrets = nil
+	local myDriverMainTurret = nil
 	local myShipTurretsById = nil
 	local myShipGunNumObj = nil
-	local myShipGunNum = nil
 	local isGunnerTurret = false
 	local gunnerTurretIsAA = false
 
@@ -962,13 +914,13 @@ local function collectFrameData()
 						myVehicleMain = mainPart
 						isGunnerTurret = false
 						gunnerTurretIsAA = false
-						-- For ships, index every Turret by ID and split by GunType == "AA" vs main naval guns
-						local mainTurrets = nil
-						local aaTurrets = nil
+						-- For ships, index every Turret by ID and find the driver's main turret (GunNum == 0: seatless non-AA turret)
+						local driverMain = nil
+						local fallbackMain = nil
+						local fallbackMainId = -1
 						local turretsById = nil
 						if kind == "Ship" then
 							myShipGunNumObj = child:FindFirstChild("GunNum")
-							myShipGunNum = safeReadVal(myShipGunNumObj)
 							local sub = child:GetChildren()
 							local fallbackId = 0
 							for j = 1, #sub do
@@ -977,45 +929,37 @@ local function collectFrameData()
 									local base = getTurretOriginPart(t)
 									if base then
 										fallbackId = fallbackId + 1
+										local seatChild = t:FindFirstChild("SBTurretSeat")
 										local tid = readValueObj(t, "ID")
+										if type(tid) ~= "number" and seatChild then
+											tid = readValueObj(seatChild, "ID")
+										end
 										if type(tid) ~= "number" then tid = fallbackId end
 										local isAA = isAATurretModel(t)
-										local rotPart = getTurretRotatingPart(t, base)
-										local occObj = t:FindFirstChild("Occupant")
-										local tOcc = safeReadVal(occObj)
-										local occupiedByOther = (type(tOcc) == "string" and tOcc ~= "" and tOcc ~= lpName)
-										local prevEntry = State.shipTurretsById and State.shipTurretsById[tid]
-										if not turretsById then turretsById = {} end
-										turretsById[tid] = {
+										local hasSeat = (seatChild ~= nil)
+										local entry = {
 											id = tid,
 											origin = base,
-											rotPart = rotPart,
 											isAA = isAA,
-											occObj = occObj,
-											occupiedByOther = occupiedByOther,
-											occupiedByMe = (tOcc == lpName),
-											prevDot = prevEntry and prevEntry.prevDot or nil,
-											prevY = prevEntry and prevEntry.prevY or nil,
-											moveScore = prevEntry and prevEntry.moveScore or 0,
-											lastMoveTime = prevEntry and prevEntry.lastMoveTime or 0,
+											hasSeat = hasSeat,
 										}
-										if not occupiedByOther then
-											if isAA then
-												if not aaTurrets then aaTurrets = {} end
-												aaTurrets[#aaTurrets + 1] = base
-											else
-												if not mainTurrets then mainTurrets = {} end
-												mainTurrets[#mainTurrets + 1] = base
+										if not turretsById then turretsById = {} end
+										turretsById[tid] = entry
+										if not isAA then
+											if not hasSeat then
+												driverMain = entry
+											elseif tid > fallbackMainId then
+												fallbackMainId = tid
+												fallbackMain = entry
 											end
 										end
 									end
 								end
 							end
 						end
-						myMainTurrets = mainTurrets
-						myAATurrets = aaTurrets
+						myDriverMainTurret = driverMain or fallbackMain
 						myShipTurretsById = turretsById
-						mySeat = (mainTurrets and mainTurrets[1]) or (aaTurrets and aaTurrets[1]) or child:FindFirstChild("Seat") or mainPart
+						mySeat = (myDriverMainTurret and myDriverMainTurret.origin) or child:FindFirstChild("Seat") or mainPart
 					elseif not myVehicle and not isGunnerTurret and withinRange then
 						-- Otherwise check if the player is a passenger manning a standalone gunner Turret
 						local turretOrigin, turretIsAA = findOccupiedTurret(child, lpName, hrpPos, kind == "Plane", playerSeated)
@@ -1023,10 +967,9 @@ local function collectFrameData()
 							myVehicle = child
 							myVehicleAddr = addr
 							myVehicleMain = mainPart
-							myMainTurrets = nil
-							myAATurrets = nil
+							myDriverMainTurret = nil
+							myShipTurretsById = nil
 							myShipGunNumObj = nil
-							myShipGunNum = nil
 							mySeat = turretOrigin
 							isGunnerTurret = true
 							gunnerTurretIsAA = turretIsAA
@@ -1071,10 +1014,9 @@ local function collectFrameData()
 						myVehicle = child
 						myVehicleAddr = addr
 						myVehicleMain = mainPart
-						myMainTurrets = nil
-						myAATurrets = nil
+						myDriverMainTurret = nil
+						myShipTurretsById = nil
 						myShipGunNumObj = nil
-						myShipGunNum = nil
 						mySeat = turretOrigin
 						isGunnerTurret = true
 						gunnerTurretIsAA = turretIsAA
@@ -1118,8 +1060,7 @@ local function collectFrameData()
 	end
 
 	-- Update cached shooter references & seat label
-	State.shooterTurrets = myMainTurrets
-	State.shooterAATurrets = myAATurrets
+	State.shipDriverMainTurret = myDriverMainTurret
 	State.shipTurretsById = myShipTurretsById
 	State.shipGunNumObj = myShipGunNumObj
 	State.shooterHrp = hrp
@@ -1138,29 +1079,14 @@ local function collectFrameData()
 		State.planeModeIdx = 1
 	end
 
-	-- Track ChangeGun button & initial ship gun state when entering a new ship
-	local isDrivingShip = (myVehicle ~= nil and not isGunnerTurret and (myMainTurrets ~= nil or myAATurrets ~= nil or myShipGunNumObj ~= nil))
+	-- Track driven ship (GunNum == 0 -> Driver Main Turret, GunNum == 1..3 -> exact AA Turret ID 1..3)
+	local isDrivingShip = (myVehicle ~= nil and not isGunnerTurret and VEHICLE_KINDS[myVehicle.Name] == "Ship")
 	if isDrivingShip then
-		local cgBtn = findChangeGunButton()
-		State.shipChangeGunBtn = cgBtn
+		State.shipVehAddr = myVehicleAddr
 		State.shipVehName = myVehicle.Name
-		if State.shipVehAddr ~= myVehicleAddr then
-			State.shipVehAddr = myVehicleAddr
-			State.activeShipTurretId = nil
-			State.lastShipIsAA = nil
-			State.shipGunNumInit = myShipGunNum
-			State.shipChangeGunInitText = safeReadText(cgBtn)
-		elseif State.shipChangeGunInitText == nil and cgBtn then
-			State.shipChangeGunInitText = safeReadText(cgBtn)
-		end
 	else
 		State.shipVehAddr = nil
 		State.shipVehName = nil
-		State.activeShipTurretId = nil
-		State.lastShipIsAA = nil
-		State.shipGunNumInit = nil
-		State.shipChangeGunBtn = nil
-		State.shipChangeGunInitText = nil
 	end
 
 	local seatLabel = "On Foot"
@@ -2884,145 +2810,60 @@ renderConn = RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- Live per-frame ship weapon mode & group-isolated active turret tracker:
-	-- 1. Main vs AA mode comes authoritatively from InfoFrame.ChangeGun.Text / Ship.GunNum (never inverted).
-	-- 2. Switching Main <-> AA immediately clears stale turret rotation state.
-	-- 3. Active turret tracking ONLY considers unoccupied turrets belonging to the active gun group
-	--    (AA turrets in AA mode, Main turrets in Main mode), preventing cross-group hijacks and teammate interference.
+	-- Exact per-frame ship GunNum -> Turret.ID mapping (verified from game Control script):
+	--   Submarine : main = Torpedo (6), origin = MainBody
+	--   GunNum 0  : Driver's Main Cannon (seatless non-AA Turret: Battleship ID 5, Carrier ID 4, etc.) -> Ship Turret (2)
+	--   GunNum k  : Exact AA Turret with ID == k (Battleship 1..2, Carrier 1..3, Cruiser/Destroyer 1) -> AA Gun (1)
 	local activeShipTurret = nil
 
 	if State.shipVehAddr ~= nil then
-		-- Step A: Determine authoritative Main (false) vs Ship AA (true) state from ChangeGun / Ship.GunNum
-		local shipIsAA = false
-		local cgText = safeReadText(State.shipChangeGunBtn)
-		if cgText and State.shipChangeGunInitText and cgText ~= State.shipChangeGunInitText then
-			shipIsAA = true
-		elseif State.shipGunNumObj and State.shipGunNumInit ~= nil then
-			local gn = safeReadVal(State.shipGunNumObj)
-			if type(gn) == "number" and gn ~= State.shipGunNumInit then
-				shipIsAA = true
-			end
-		end
-
 		local isSubmarine = (State.shipVehName == "Submarine")
-		if State.autoWeapon and not State.hasToolOverride then
-			local mainIdx = isSubmarine and 6 or 2 -- Submarine main weapon is Torpedo (6), surface ships use ShipTurret (2)
-			local desiredIdx = shipIsAA and 1 or mainIdx
-			if State.weaponIndex ~= desiredIdx then
-				State.weaponIndex = desiredIdx
-				State.hudDirty = true
-			end
-		end
+		local gn = safeReadVal(State.shipGunNumObj)
+		if type(gn) ~= "number" then gn = 0 end
 
-		-- Reset turret rotation scores the instant Main <-> AA flips
-		if State.lastShipIsAA ~= shipIsAA then
-			State.lastShipIsAA = shipIsAA
-			State.activeShipTurretId = nil
-			if State.shipTurretsById then
-				for _, entry in pairs(State.shipTurretsById) do
-					entry.moveScore = 0
-					entry.lastMoveTime = 0
-					entry.prevDot = nil
-					entry.prevY = nil
+		if isSubmarine then
+			if State.autoWeapon and not State.hasToolOverride then
+				if State.weaponIndex ~= 6 then
+					State.weaponIndex = 6
+					State.hudDirty = true
 				end
 			end
-		end
-
-		-- Step B: Resolve the exact active turret ONLY within the currently active gun group
-		local weaponNow = getWeapon()
-		local wantAA = (weaponNow.id == "AA")
-		local wantShipGroup = (weaponNow.id == "AA" or weaponNow.id == "ShipTurret")
-
-		if wantShipGroup and State.shipTurretsById then
-			local lpName = LocalPlayer and LocalPlayer.Name or ""
-			-- Refresh per-turret Occupant flags at ~4 Hz (not 144 Hz) to save pcall/memory overhead
-			local pollOcc = (now - State.lastTurretOccPoll) >= 0.25
-			if pollOcc then
-				State.lastTurretOccPoll = now
-			end
-
-			local shipLook = safePartLookVec(State.shooterVelPart)
-			local currentEntry = State.activeShipTurretId and State.shipTurretsById[State.activeShipTurretId] or nil
-			if currentEntry and (currentEntry.isAA ~= wantAA or currentEntry.occupiedByOther) then
-				State.activeShipTurretId = nil
-				currentEntry = nil
-			end
-
-			local directOccEntry = nil
-			local firstGroupEntry = nil
-			local bestOther = nil
-			local bestOtherScore = 0.012
-
-			for _, entry in pairs(State.shipTurretsById) do
-				if pollOcc and entry.occObj then
-					local ov = safeReadVal(entry.occObj)
-					entry.occupiedByOther = (type(ov) == "string" and ov ~= "" and ov ~= lpName)
-					entry.occupiedByMe = (ov == lpName)
+			if not State.hasToolOverride then
+				local liveLabel = "Torpedo (Submarine)"
+				if State.currentSeatName ~= liveLabel then
+					State.currentSeatName = liveLabel
+					State.hudDirty = true
 				end
+			end
+		else
+			if gn == 0 then
+				activeShipTurret = State.shipDriverMainTurret
+			elseif State.shipTurretsById and State.shipTurretsById[gn] then
+				activeShipTurret = State.shipTurretsById[gn]
+			end
 
-				if entry.isAA == wantAA and not entry.occupiedByOther then
-					if not firstGroupEntry then firstGroupEntry = entry end
-					if entry.occupiedByMe then directOccEntry = entry end
-
-					local tLook = safePartLookVec(entry.rotPart)
-					if tLook then
-						local dot = shipLook and tLook:Dot(shipLook) or tLook.X
-						local ty = tLook.Y
-						if entry.prevDot ~= nil then
-							local delta = math.abs(dot - entry.prevDot) + math.abs(ty - entry.prevY)
-							if delta < 0.005 then delta = 0 end
-							entry.moveScore = entry.moveScore * 0.85 + delta
-							if delta > 0.005 then
-								entry.lastMoveTime = now
-							end
-						end
-						entry.prevDot = dot
-						entry.prevY = ty
-
-						if entry ~= currentEntry and entry.moveScore > bestOtherScore then
-							bestOtherScore = entry.moveScore
-							bestOther = entry
-						end
-					end
+			local isAA = (gn >= 1) and ((not activeShipTurret) or activeShipTurret.isAA)
+			if State.autoWeapon and not State.hasToolOverride then
+				local desiredIdx = isAA and 1 or 2
+				if State.weaponIndex ~= desiredIdx then
+					State.weaponIndex = desiredIdx
+					State.hudDirty = true
+				end
+			end
+			if not State.hasToolOverride then
+				local liveLabel
+				if gn == 0 then
+					local tid = activeShipTurret and activeShipTurret.id or 0
+					liveLabel = (tid > 0)
+						and string.format("Main Gun #%d (%s)", tid, State.shipVehName or "Ship")
+						or string.format("Main Gun (%s)", State.shipVehName or "Ship")
 				else
-					entry.moveScore = 0
-					entry.prevDot = nil
-					entry.prevY = nil
+					liveLabel = string.format("AA Gun #%d (%s)", gn, State.shipVehName or "Ship")
 				end
-			end
-
-			if directOccEntry then
-				State.activeShipTurretId = directOccEntry.id
-			else
-				local currentStillMoving = currentEntry and ((now - (currentEntry.lastMoveTime or 0)) <= 0.35)
-				if not currentEntry then
-					if bestOther then
-						State.activeShipTurretId = bestOther.id
-					elseif firstGroupEntry then
-						State.activeShipTurretId = firstGroupEntry.id
-					end
-				elseif not currentStillMoving and bestOther and bestOtherScore > (currentEntry.moveScore * 1.4 + 0.012) then
-					State.activeShipTurretId = bestOther.id
+				if State.currentSeatName ~= liveLabel then
+					State.currentSeatName = liveLabel
+					State.hudDirty = true
 				end
-			end
-
-			if State.activeShipTurretId then
-				activeShipTurret = State.shipTurretsById[State.activeShipTurretId]
-			end
-		end
-
-		if not State.hasToolOverride then
-			local liveLabel
-			if isSubmarine and not shipIsAA then
-				liveLabel = "Torpedo (Submarine)"
-			elseif activeShipTurret then
-				liveLabel = string.format("Turret #%d [%s] (%s)", activeShipTurret.id, activeShipTurret.isAA and "AA" or "MAIN", State.shipVehName or "Ship")
-			else
-				liveLabel = string.format("%s (%s)", shipIsAA and "Ship AA" or "Main Guns", State.shipVehName or "Ship")
-			end
-			if State.currentSeatName ~= liveLabel then
-				State.currentSeatName = liveLabel
-				State.hudDirty = true
 			end
 		end
 	end
@@ -3040,18 +2881,13 @@ renderConn = RunService.RenderStepped:Connect(function()
 		if vpPos then
 			originPos = vpPos
 		end
-	elseif activeShipTurret and ((weapon.id == "AA" and activeShipTurret.isAA) or (weapon.id == "ShipTurret" and not activeShipTurret.isAA)) then
+	elseif activeShipTurret then
 		local tp = safePartPos(activeShipTurret.origin)
 		if tp then
 			originPos = tp + Vector3.new(0, State.shooterYOffset, 0)
 		end
-	elseif weapon.id == "AA" and State.shooterAATurrets and #State.shooterAATurrets > 0 then
-		local tp = safePartPos(State.shooterAATurrets[1])
-		if tp then
-			originPos = tp + Vector3.new(0, State.shooterYOffset, 0)
-		end
-	elseif weapon.id == "ShipTurret" and State.shooterTurrets and #State.shooterTurrets > 0 then
-		local tp = safePartPos(State.shooterTurrets[1])
+	elseif State.shipVehAddr ~= nil and weapon.id == "ShipTurret" and State.shipDriverMainTurret then
+		local tp = safePartPos(State.shipDriverMainTurret.origin)
 		if tp then
 			originPos = tp + Vector3.new(0, State.shooterYOffset, 0)
 		end
