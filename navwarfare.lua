@@ -78,6 +78,8 @@ local CONFIG = {
 		LockCursor = 0x54,          -- T
 		CycleTarget = 0x09,         -- Tab
 		ClearTarget = 0x58,         -- X
+		PlanePrevWeapon = 0x25,     -- Left Arrow (toggle Plane Cannon <-> CCIP / Torpedo)
+		PlaneNextWeapon = 0x27,     -- Right Arrow (toggle Plane Cannon <-> CCIP / Torpedo)
 		ToggleHUD = 0x48,           -- H
 		StopScript = 0x23,          -- End
 	},
@@ -228,6 +230,9 @@ local State = {
 	shipChangeGunInitText = nil, -- Initial ChangeGun.Text when entering ship (Main Guns)
 	shipVehAddr = nil,         -- Tracks which ship we entered so init values reset on new ship
 	shipVehName = nil,         -- Cached ship name for live Turret #N HUD label
+	planeVehAddr = nil,        -- Tracks which plane we are piloting (for Left/Right weapon toggle)
+	planeVehName = nil,        -- "Bomber" | "Torpedo Bomber" | "Large Bomber"
+	planeModeIdx = 1,          -- 1 = Plane Cannon, 2 = CCIP Bomb (or Torpedo on Torpedo Bomber)
 	hasToolOverride = false,   -- True when an equipped Tool (e.g. RPG) overrides seat auto-weapon
 	shooterHrp = nil,          -- Character HRP (used for handheld weapons like RPG)
 	shooterVelPart = nil,
@@ -1119,6 +1124,20 @@ local function collectFrameData()
 	State.shipGunNumObj = myShipGunNumObj
 	State.shooterHrp = hrp
 
+	-- Track piloted plane for Left/Right Arrow weapon toggle (Cannon <-> CCIP Bomb or Torpedo)
+	local isPilotingPlane = (myVehicle ~= nil and not isGunnerTurret and VEHICLE_KINDS[myVehicle.Name] == "Plane")
+	if isPilotingPlane then
+		State.planeVehName = myVehicle.Name
+		if State.planeVehAddr ~= myVehicleAddr then
+			State.planeVehAddr = myVehicleAddr
+			State.planeModeIdx = 1
+		end
+	else
+		State.planeVehAddr = nil
+		State.planeVehName = nil
+		State.planeModeIdx = 1
+	end
+
 	-- Track ChangeGun button & initial ship gun state when entering a new ship
 	local isDrivingShip = (myVehicle ~= nil and not isGunnerTurret and (myMainTurrets ~= nil or myAATurrets ~= nil or myShipGunNumObj ~= nil))
 	if isDrivingShip then
@@ -1205,6 +1224,12 @@ local function collectFrameData()
 		if not matchedIdx and not isDrivingShip then
 			if isGunnerTurret then
 				matchedIdx = gunnerTurretIsAA and 1 or 2
+			elseif isPilotingPlane then
+				if State.planeModeIdx == 2 then
+					matchedIdx = (State.planeVehName == "Torpedo Bomber") and 6 or 4
+				else
+					matchedIdx = 3
+				end
 			else
 				local searchStr = table.concat({
 					mySeat and mySeat.Name or "",
@@ -1705,7 +1730,7 @@ end
 -- Footer
 HUD.footerDiv     = makeLine(12, THEME.divider, 1.0, 1)
 HUD.footerTxt     = makeText(13, 11, FONT_MONO, THEME.textMuted, true)
-HUD.footerTxt.Text = "[T]Lock [Tab]Next [X]Clr [End]Stop"
+HUD.footerTxt.Text = "[T]Lock [Tab]Next [X]Clr [</>]Air [End]Stop"
 
 local function setRect(box, x, y, w, h, visible)
 	box.Position = Vector2.new(x, y)
@@ -3059,6 +3084,17 @@ renderConn = RunService.RenderStepped:Connect(function()
 				State.selectedAddr = nil
 				State.hudDirty = true
 				State.listDirty = true
+			end
+			local leftAir = wasKeyJustPressed(CONFIG.Keys.PlanePrevWeapon)
+			local rightAir = wasKeyJustPressed(CONFIG.Keys.PlaneNextWeapon)
+			if (leftAir or rightAir) and State.planeVehName ~= nil and not State.hasToolOverride then
+				State.planeModeIdx = (State.planeModeIdx == 1) and 2 or 1
+				if State.planeModeIdx == 2 then
+					State.weaponIndex = (State.planeVehName == "Torpedo Bomber") and 6 or 4
+				else
+					State.weaponIndex = 3
+				end
+				State.hudDirty = true
 			end
 			if wasKeyJustPressed(CONFIG.Keys.ToggleHUD) then
 				State.hudCollapsed = not State.hudCollapsed
