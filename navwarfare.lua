@@ -1,21 +1,3 @@
---[[
-================================================================================
-  NAVAL WARFARE -- 3D BALLISTIC & INTERCEPT TRAJECTORY CALCULATOR (MATCHA VM)
-================================================================================
-  Optimized for Matcha external Luau VM:
-    - Fixed pre-allocated Drawing pool (zero per-frame allocations).
-    - Static HUD geometry written only on startup, viewport resize, or collapse.
-    - Dynamic HUD text/colors throttled (~5 Hz) + dirty-checked (never rewrites
-      unchanged strings/properties to the C++ overlay thread).
-    - Per-frame kinematics & WorldToScreen run ONLY for the locked target;
-      flat-trajectory weapons use 1 Line segment, curved arcs use 12.
-    - All external Instance reads and WorldToScreen outputs are pcall/NaN/bounds
-      guarded so destroyed vehicles or near-plane projections never crash Matcha.
-    - Clean teardown: press [End] or run `_G.NavWarfareStop()`.
-================================================================================
-]]
-
--- Clean up any previous instance of this script before starting
 if type(_G.NavWarfareStop) == "function" then
 	pcall(_G.NavWarfareStop)
 end
@@ -30,27 +12,24 @@ local Mouse = LocalPlayer and LocalPlayer:GetMouse()
 local FONT_MONO = (Drawing and Drawing.Fonts and Drawing.Fonts.Monospace) or 5
 local FONT_BOLD = (Drawing and Drawing.Fonts and Drawing.Fonts.SystemBold) or 2
 
---------------------------------------------------------------------------------
--- CONFIGURATION
---------------------------------------------------------------------------------
 local CONFIG = {
-	-- Physics & scanning (Workspace.Gravity is not bound in Matcha)
+
 	Gravity = 196.2,
 	SeaLevelY = 0,
-	ScanInterval = 0.5,             -- Seconds between collector workspace scans (snappy seat/gun switching)
-	MaxFireDefer = 3.0,             -- Max seconds to defer Workspace scans while holding Fire (F)
-	FireKey = 0x46,                 -- F key (deferred scan while firing to prevent stutters)
-	HudRefreshInterval = 0.2,       -- Seconds between locked-target telemetry refreshes (~5 Hz)
-	ListRefreshInterval = 0.8,      -- Seconds between target list distance/sort/row refreshes (~1.25 Hz)
-	InputPollInterval = 0.025,      -- Seconds between WinAPI key/click polls (~40 Hz)
-	SeatSearchRadius = 450,         -- Large enough for bow/stern AA turrets on Battleships & Carriers
-	VelocitySmoothRate = 25,        -- Frame-rate independent exponential smoothing rate (Hz; higher = snappier)
-	AccelSmoothRate = 6,            -- Exponential smoothing rate for turning-plane acceleration (Hz)
-	MaxTargetAccel = 90,            -- Max clamped target acceleration (studs/s^2) to reject jitter
-	AccelLeadDamping = 0.35,        -- Damping factor on quadratic lead at longer ToF
-	PingCompScale = 0.5,            -- Multiplier on GetPingValue() (0.5 = one-way latency; prevents AA over-lead)
-	BaseLatencySec = 0.05,          -- Extra lead for server spawn / interpolation delay (seconds)
-	ShipAimYOffset = {              -- Hull-center Y offset above MainBody per ship class
+	ScanInterval = 0.5,
+	MaxFireDefer = 3.0,
+	FireKey = 0x46,
+	HudRefreshInterval = 0.2,
+	ListRefreshInterval = 0.8,
+	InputPollInterval = 0.025,
+	SeatSearchRadius = 450,
+	VelocitySmoothRate = 25,
+	AccelSmoothRate = 6,
+	MaxTargetAccel = 90,
+	AccelLeadDamping = 0.35,
+	PingCompScale = 0.5,
+	BaseLatencySec = 0.05,
+	ShipAimYOffset = {
 		["Submarine"]     = 0,
 		["Destroyer"]     = 3,
 		["Cruiser"]       = 5,
@@ -58,7 +37,7 @@ local CONFIG = {
 		["Carrier"]       = 8,
 		["Battleship"]    = 8,
 	},
-	KnownMaxHP = {                  -- Baseline max HP so already-damaged hulls/bases show accurate HP bar %
+	KnownMaxHP = {
 		["Carrier"]       = 10000,
 		["Battleship"]    = 10000,
 		["USDock"]        = 25000,
@@ -66,25 +45,22 @@ local CONFIG = {
 		["US Harbour"]    = 25000,
 		["Japan Harbour"] = 25000,
 	},
-	ArcSegments = 12,               -- Pooled 2D line segments for curved ballistic arcs
-	MaxLeadTime = 25,               -- Maximum intercept lookahead (seconds)
-	MaxTorpedoTime = 60,            -- Maximum torpedo run time (seconds)
-	BallisticIterations = 8,        -- Fixed-point iterations for gravity solver
-	MaxVisibleRows = 8,             -- Fixed Drawing pool rows in HUD target list
+	ArcSegments = 12,
+	MaxLeadTime = 25,
+	MaxTorpedoTime = 60,
+	BallisticIterations = 8,
+	MaxVisibleRows = 8,
 
-	-- Windows Virtual-Key codes (for iskeypressed)
-	-- https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
 	Keys = {
-		LockCursor = 0x54,          -- T
-		CycleTarget = 0x09,         -- Tab
-		ClearTarget = 0x58,         -- X
-		PlanePrevWeapon = 0x25,     -- Left Arrow (toggle Plane Cannon <-> CCIP / Torpedo)
-		PlaneNextWeapon = 0x27,     -- Right Arrow (toggle Plane Cannon <-> CCIP / Torpedo)
-		ToggleHUD = 0x48,           -- H
-		StopScript = 0x23,          -- End
+		LockCursor = 0x54,
+		CycleTarget = 0x09,
+		ClearTarget = 0x58,
+		PlanePrevWeapon = 0x25,
+		PlaneNextWeapon = 0x27,
+		ToggleHUD = 0x48,
+		StopScript = 0x23,
 	},
 
-	-- Weapon / seat profiles
 	Weapons = {
 		{
 			id = "AA",
@@ -157,7 +133,6 @@ local CONFIG = {
 	},
 }
 
--- BasePart subclasses (Matcha's IsA is broken and always returns true)
 local BASEPART_CLASSES = {
 	Part = true,
 	MeshPart = true,
@@ -193,46 +168,41 @@ local function isSeat(inst)
 	return inst ~= nil and SEAT_CLASSES[inst.ClassName] == true
 end
 
---------------------------------------------------------------------------------
--- STATE
---------------------------------------------------------------------------------
 local State = {
 	running = true,
-	targets = {},              -- Flat array of TargetEntry (swapped atomically by collector)
-	targetMap = {},            -- [model.Address] = TargetEntry (swapped atomically)
-	selectedAddr = nil,        -- Selected target's model.Address (never instance ref)
-	filter = "All",            -- "All" | "Ship" | "Plane" | "Base"
+	targets = {},
+	targetMap = {},
+	selectedAddr = nil,
+	filter = "All",
 	autoWeapon = true,
 	weaponIndex = 1,
 	hudCollapsed = false,
 	dropdownOpen = false,
 	weaponDropdownOpen = false,
-	hudCustomX = nil,          -- Draggable HUD custom X/Y position (nil = default right-center)
+	hudCustomX = nil,
 	hudCustomY = nil,
 	hudDragging = false,
 	hudDragOffX = 0,
 	hudDragOffY = 0,
 	currentSeatName = "On Foot",
-	speedDeltas = {},          -- Per-weapon-ID speed tuning offsets (preserved when switching weapons)
+	speedDeltas = {},
 	pendingLockCursor = false,
 
-	-- Cached by collector so RenderStepped never walks the DataModel tree
 	shooterPart = nil,
-	shipDriverMainTurret = nil, -- Driver's main turret (GunNum == 0; seatless non-AA turret, e.g. Battleship ID 5 / Carrier ID 4)
-	shipTurretsById = nil,     -- [id] = { id, origin, isAA, hasSeat } (GunNum >= 1 maps 1:1 to Turret.ID)
-	shipGunNumObj = nil,       -- Cached Ship.GunNum IntValue (0 = Main Cannon, 1..3 = AA Turret ID 1..3)
-	shipVehAddr = nil,         -- Tracks which ship we are driving
-	shipVehName = nil,         -- Cached ship name for HUD label
-	planeVehAddr = nil,        -- Tracks which plane we are piloting (for Left/Right weapon toggle)
-	planeVehName = nil,        -- "Bomber" | "Torpedo Bomber" | "Large Bomber"
-	planeModeIdx = 1,          -- 1 = Plane Cannon, 2 = CCIP Bomb (or Torpedo on Torpedo Bomber)
-	hasToolOverride = false,   -- True when an equipped Tool (e.g. RPG) overrides seat auto-weapon
-	shooterHrp = nil,          -- Character HRP (used for handheld weapons like RPG)
+	shipDriverMainTurret = nil,
+	shipTurretsById = nil,
+	shipGunNumObj = nil,
+	shipVehAddr = nil,
+	shipVehName = nil,
+	planeVehAddr = nil,
+	planeVehName = nil,
+	planeModeIdx = 1,
+	hasToolOverride = false,
+	shooterHrp = nil,
 	shooterVelPart = nil,
 	shooterYOffset = 1.5,
 	filteredSnapshot = {},
 
-	-- Dirty / throttle flags to keep Drawing writes minimal
 	hudDirty = true,
 	listDirty = true,
 	hudLayoutDirty = true,
@@ -247,15 +217,11 @@ local State = {
 	lastDropdownOpen = nil,
 	lastWeaponDropdownOpen = nil,
 
-	-- Cached weapon profile (avoids per-frame table allocation)
 	cachedWeaponIdx = -1,
 	cachedWeaponDelta = 0,
 	cachedWeapon = nil,
 }
 
---------------------------------------------------------------------------------
--- SAFE READ & VALIDATION HELPERS
---------------------------------------------------------------------------------
 local function isValidVec3(v)
 	if not v then return false end
 	local x, y, z = v.X, v.Y, v.Z
@@ -272,7 +238,6 @@ local function isValidScreenPos(sp, vw, vh)
 	return true
 end
 
--- Hoisted property readers (zero per-call closure allocations)
 local function readPos(p) return p.Position end
 local function readVel(p) return p.AssemblyLinearVelocity end
 local function readLookVec(p) return p.CFrame.LookVector end
@@ -357,9 +322,6 @@ local function getWeapon()
 	return State.cachedWeapon
 end
 
---------------------------------------------------------------------------------
--- BALLISTIC & INTERCEPT PHYSICS ENGINE
---------------------------------------------------------------------------------
 local Trajectory = {}
 
 local function predictTargetPos(targetPos, targetVel, targetAccel, t)
@@ -409,7 +371,6 @@ function Trajectory.solveFlatIntercept(shooterPos, shooterVel, targetPos, target
 		end
 	end
 
-	-- Refine intercept time for turning targets (planes banking under acceleration)
 	if targetAccel and targetAccel.Magnitude >= 0.5 then
 		for _ = 1, 4 do
 			local pPred = predictTargetPos(targetPos, targetVel, targetAccel, t) - inheritVel * t
@@ -706,7 +667,7 @@ function Trajectory.solveFixedBoresight(originPos, shooterVel, noseDir, projSpee
 
 	if originPos.Y > CONFIG.SeaLevelY then
 		if gravity > 1e-4 then
-			-- Solve: originPos.Y + actualVel.Y * t - 0.5 * g * t^2 = SeaLevelY
+
 			local dy = originPos.Y - CONFIG.SeaLevelY
 			local disc = actualVel.Y * actualVel.Y + 2 * gravity * dy
 			local tSea = (actualVel.Y + math.sqrt(math.max(0, disc))) / gravity
@@ -749,10 +710,6 @@ function Trajectory.samplePoint(origin, launchVel, gravity, u)
 	)
 end
 
---------------------------------------------------------------------------------
--- COLLECTOR (SLOW LOOP: 1 Hz, ALL DATAMODEL TREE WALKS LIVE HERE)
---------------------------------------------------------------------------------
--- Verified Naval Warfare direct-Workspace vehicle whitelist (O(1) lookup, skips Islands/Docks/Bullets)
 local VEHICLE_KINDS = {
 	["Bomber"]         = "Plane",
 	["Torpedo Bomber"] = "Plane",
@@ -818,7 +775,6 @@ local function readValueObj(parent, childName)
 	return ok and val or nil
 end
 
--- GunType = "AA" lives on Turret.SBTurretSeat (checked on both Turret and SBTurretSeat)
 local function isAATurretModel(t)
 	local gunType = readValueObj(t, "GunType")
 	if type(gunType) == "string" and string.upper(gunType) == "AA" then
@@ -838,7 +794,7 @@ local function findOccupiedTurret(container, lpName, hrpPos, defaultIsAA, player
 	local sub = container:GetChildren()
 	local bestOrigin = nil
 	local bestIsAA = false
-	local bestDist = 6.5 -- Max studs from seat center to HRP when seated
+	local bestDist = 6.5
 
 	for j = 1, #sub do
 		local t = sub[j]
@@ -847,12 +803,10 @@ local function findOccupiedTurret(container, lpName, hrpPos, defaultIsAA, player
 			local origin = getTurretOriginPart(t) or seat
 			local isAA = isAATurretModel(t) or (defaultIsAA == true)
 
-			-- Exact server Occupant match on turret model or seat
 			if readValueObj(t, "Occupant") == lpName or (seat and readValueObj(seat, "Occupant") == lpName) then
 				return origin, isAA
 			end
 
-			-- Proximity fallback ONLY when Humanoid.Sit == true (prevents deck walking from triggering AA)
 			if playerSeated and hrpPos and seat and isBasePart(seat) then
 				local sp = safePartPos(seat)
 				if sp then
@@ -874,14 +828,12 @@ local function collectFrameData()
 	local lpName = LocalPlayer and LocalPlayer.Name or ""
 	local myTeam = LocalPlayer and LocalPlayer.Team and LocalPlayer.Team.Name or nil
 
-	-- 1. Resolve local player character, root, seated state, equipped tool
 	local char = LocalPlayer and LocalPlayer.Character
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
 	local hrpPos = safePartPos(hrp)
 	local playerSeated = isPlayerSeated(char)
 	local equippedTool = char and char:FindFirstChildOfClass("Tool")
 
-	-- 2. Single-pass direct Workspace scan using exact Naval Warfare vehicle whitelist
 	local candidates = {}
 	local myVehicle = nil
 	local myVehicleAddr = nil
@@ -907,14 +859,13 @@ local function collectFrameData()
 					local occ = readValueObj(child, "Occupant")
 					local withinRange = hrpPos and ((pos - hrpPos).Magnitude <= CONFIG.SeatSearchRadius)
 
-					-- Check if the player is piloting/driving this vehicle FIRST (so ship turrets don't hijack Ship.GunNum)
 					if occ == lpName then
 						myVehicle = child
 						myVehicleAddr = addr
 						myVehicleMain = mainPart
 						isGunnerTurret = false
 						gunnerTurretIsAA = false
-						-- For ships, index every Turret by ID and find the driver's main turret (GunNum == 0: seatless non-AA turret)
+
 						local driverMain = nil
 						local fallbackMain = nil
 						local fallbackMainId = -1
@@ -961,7 +912,7 @@ local function collectFrameData()
 						myShipTurretsById = turretsById
 						mySeat = (myDriverMainTurret and myDriverMainTurret.origin) or child:FindFirstChild("Seat") or mainPart
 					elseif not myVehicle and not isGunnerTurret and withinRange then
-						-- Otherwise check if the player is a passenger manning a standalone gunner Turret
+
 						local turretOrigin, turretIsAA = findOccupiedTurret(child, lpName, hrpPos, kind == "Plane", playerSeated)
 						if turretOrigin then
 							myVehicle = child
@@ -976,7 +927,6 @@ local function collectFrameData()
 						end
 					end
 
-					-- Filter out friendly team, dead/sinking hulls (HP <= 0 or non-sub underwater)
 					local vTeam = readValueObj(child, "Team")
 					local hpObj = child:FindFirstChild("HP")
 					local vHP = nil
@@ -1003,7 +953,7 @@ local function collectFrameData()
 				end
 			end
 		elseif (name == "Island" or name == "USDock" or name == "JapanDock") and isModel(child) then
-			-- Detect if player is manning an Island/Harbour turret AND add enemy/neutral bases as targets
+
 			local mainPart = child:FindFirstChild("MainBody")
 			local iPos = safePartPos(mainPart)
 			if iPos then
@@ -1023,7 +973,6 @@ local function collectFrameData()
 					end
 				end
 
-				-- Add enemy Harbours & enemy/neutral Islands as selectable "Base" targets
 				local vTeam = readValueObj(child, "Team")
 				local hpObj = child:FindFirstChild("HP")
 				local vHP = safeReadVal(hpObj)
@@ -1059,13 +1008,11 @@ local function collectFrameData()
 		end
 	end
 
-	-- Update cached shooter references & seat label
 	State.shipDriverMainTurret = myDriverMainTurret
 	State.shipTurretsById = myShipTurretsById
 	State.shipGunNumObj = myShipGunNumObj
 	State.shooterHrp = hrp
 
-	-- Track piloted plane for Left/Right Arrow weapon toggle (Cannon <-> CCIP Bomb or Torpedo)
 	local isPilotingPlane = (myVehicle ~= nil and not isGunnerTurret and VEHICLE_KINDS[myVehicle.Name] == "Plane")
 	if isPilotingPlane then
 		State.planeVehName = myVehicle.Name
@@ -1079,7 +1026,6 @@ local function collectFrameData()
 		State.planeModeIdx = 1
 	end
 
-	-- Track driven ship (GunNum == 0 -> Driver Main Turret, GunNum == 1..3 -> exact AA Turret ID 1..3)
 	local isDrivingShip = (myVehicle ~= nil and not isGunnerTurret and VEHICLE_KINDS[myVehicle.Name] == "Ship")
 	if isDrivingShip then
 		State.shipVehAddr = myVehicleAddr
@@ -1098,7 +1044,7 @@ local function collectFrameData()
 			if isGunnerTurret then
 				seatLabel = string.format("%s (%s)", gunnerTurretIsAA and "AA Turret" or "Cannon Turret", myVehicle.Name)
 			elseif isDrivingShip then
-				seatLabel = nil -- Owned by RenderStepped live turret tracker (prevents 0.5s flicker)
+				seatLabel = nil
 			else
 				seatLabel = string.format("%s (%s)", mySeat.Name, myVehicle.Name)
 			end
@@ -1129,11 +1075,6 @@ local function collectFrameData()
 		State.hudDirty = true
 	end
 
-	-- Auto-select weapon profile if enabled:
-	-- Priority 1: Equipped Tool (e.g. RPG takes priority even in a plane, ship, or turret seat)
-	-- Priority 2: Occupied standalone Turret (uses GunType == "AA" -> AA Gun, else Ship Turret)
-	-- Priority 3: Driving a ship -> handled exclusively by RenderStepped (never fought here)
-	-- Priority 4: Seat / Vehicle name match
 	State.hasToolOverride = false
 	if State.autoWeapon then
 		local matchedIdx = nil
@@ -1175,7 +1116,6 @@ local function collectFrameData()
 		end
 	end
 
-	-- 3. Build fresh target map & list atomically (preserves kinematic history by Address)
 	local oldMap = State.targetMap
 	local newMap = {}
 	local newList = {}
@@ -1260,12 +1200,8 @@ local function collectFrameData()
 	State.targets = newList
 end
 
---------------------------------------------------------------------------------
--- DRAWING POOL (CREATED ONCE, REUSED EVERY FRAME, REMOVED ON STOP)
---------------------------------------------------------------------------------
 local allDrawings = {}
 
--- Auto-detect Matcha's Drawing.Transparency polarity (1 = opaque vs 0 = opaque)
 local TRANS_IS_ALPHA = true
 do
 	local ok, val = pcall(function()
@@ -1301,7 +1237,6 @@ local function newDrawing(kind, props)
 	return d
 end
 
--- Dirty-check cache so we never rewrite identical strings/colors/vis flags to C++
 local propCache = {}
 
 local function setVis(d, key, vis)
@@ -1325,7 +1260,6 @@ local function setColor(d, key, col)
 	end
 end
 
--- 3D->2D Overlay Pool
 local Overlay = {
 	arcLines = {},
 	activeArcs = 0,
@@ -1463,9 +1397,6 @@ local function hideOverlay()
 	setVis(Overlay.hpBarFill, "hpFillV", false)
 end
 
---------------------------------------------------------------------------------
--- INTERACTIVE DRAWING HUD (DARK FROSTED-GLASS OPAQUE, STATIC LAYOUT + 5Hz TEXT)
---------------------------------------------------------------------------------
 local THEME = {
 	glassBg       = Color3.fromRGB(13, 17, 25),
 	glassBorder   = Color3.fromRGB(58, 76, 102),
@@ -1543,7 +1474,6 @@ local function makeLine(z, color, opacity, thickness)
 	})
 end
 
--- Shell & Header (frosted dark glass, 95-98% opaque)
 HUD.bg            = makeBox(10, true,  THEME.glassBg, 0.95, 8)
 HUD.border        = makeBox(11, false, THEME.glassBorder, 0.95, 8, 1)
 HUD.header        = makeBox(11, true,  THEME.headerBg, 0.98, 8)
@@ -1562,7 +1492,6 @@ HUD.collapseTxt   = makeText(14, 14, FONT_BOLD, THEME.textPrimary, true)
 
 HUD.seatTxt       = makeText(12, 12, FONT_MONO, THEME.textSecondary, false)
 
--- Weapon dropdown button & Auto button
 HUD.weaponBg      = makeBox(11, true,  THEME.btnBg, 1.0, 5)
 HUD.weaponBdr     = makeBox(12, false, THEME.btnBorder, 1.0, 5, 1)
 HUD.weaponTxt     = makeText(13, 12, FONT_MONO, THEME.textPrimary, false)
@@ -1572,7 +1501,6 @@ HUD.autoBg        = makeBox(11, true,  THEME.autoOnBg, 1.0, 5)
 HUD.autoBdr       = makeBox(12, false, THEME.btnBorder, 1.0, 5, 1)
 HUD.autoTxt       = makeText(13, 12, FONT_MONO, THEME.textPrimary, true)
 
--- Weapon dropdown menu card + fixed rows
 HUD.wepListBg     = makeBox(11, true,  THEME.cardBg, 0.98, 6)
 HUD.wepListBdr    = makeBox(12, false, THEME.cardBorder, 1.0, 6, 1)
 HUD.wepRows       = {}
@@ -1587,7 +1515,6 @@ for i = 1, #CONFIG.Weapons do
 	HUD.wepRows[i].txt.Text = CONFIG.Weapons[i].name
 end
 
--- Speed fine-tune
 HUD.spdMinusBg    = makeBox(11, true,  THEME.btnBg, 1.0, 5)
 HUD.spdMinusBdr   = makeBox(12, false, THEME.btnBorder, 1.0, 5, 1)
 HUD.spdMinusTxt   = makeText(13, 12, FONT_MONO, THEME.textPrimary, true)
@@ -1602,7 +1529,6 @@ HUD.spdPlusBdr    = makeBox(12, false, THEME.btnBorder, 1.0, 5, 1)
 HUD.spdPlusTxt    = makeText(13, 12, FONT_MONO, THEME.textPrimary, true)
 HUD.spdPlusTxt.Text = "+25"
 
--- Telemetry card (4 lines)
 HUD.teleBg        = makeBox(11, true,  THEME.cardBg, 0.98, 6)
 HUD.teleBdr       = makeBox(12, false, THEME.cardBorder, 1.0, 6, 1)
 HUD.teleLines     = {}
@@ -1610,13 +1536,11 @@ for i = 1, 4 do
 	HUD.teleLines[i] = makeText(13, 12, FONT_MONO, THEME.textPrimary, false)
 end
 
--- Target selector dropdown button
 HUD.dropBg        = makeBox(11, true,  THEME.btnBg, 1.0, 5)
 HUD.dropBdr       = makeBox(12, false, THEME.btnBorder, 1.0, 5, 1)
 HUD.dropTxt       = makeText(13, 12, FONT_MONO, THEME.textPrimary, false)
 HUD.dropArrow     = makeText(13, 12, FONT_BOLD, THEME.textAccent, true)
 
--- Segmented filter bar (visible when dropdown is open)
 HUD.filterTrack    = makeBox(11, true,  THEME.cardBg, 0.98, 6)
 HUD.filterTrackBdr = makeBox(12, false, THEME.cardBorder, 1.0, 6, 1)
 
@@ -1636,7 +1560,6 @@ HUD.filterBaseBg   = makeBox(12, true, THEME.cardBg, 1.0, 4)
 HUD.filterBaseTxt  = makeText(13, 12, FONT_MONO, THEME.textSecondary, true)
 HUD.filterBaseTxt.Text = "Bases"
 
--- Target list card + fixed row pool
 HUD.listBg        = makeBox(11, true,  THEME.cardBg, 0.98, 6)
 HUD.listBdr       = makeBox(12, false, THEME.cardBorder, 1.0, 6, 1)
 HUD.emptyTxt      = makeText(13, 12, FONT_MONO, THEME.textMuted, true)
@@ -1653,7 +1576,6 @@ for i = 1, CONFIG.MaxVisibleRows do
 	}
 end
 
--- Footer
 HUD.footerDiv     = makeLine(12, THEME.divider, 1.0, 1)
 HUD.footerTxt     = makeText(13, 11, FONT_MONO, THEME.textMuted, true)
 HUD.footerTxt.Text = "[T]Lock [Tab]Next [X]Clr [</>]Air [End]Stop"
@@ -1668,7 +1590,6 @@ local function pointInRect(px, py, rx, ry, rw, rh)
 	return px >= rx and px <= (rx + rw) and py >= ry and py <= (ry + rh)
 end
 
--- Called ONLY on startup, viewport resize, collapse, or dropdown toggle
 local function layoutHUDGeometry(vw, vh)
 	local W = HUD.width
 	local collapsed = State.hudCollapsed
@@ -1687,7 +1608,6 @@ local function layoutHUDGeometry(vw, vh)
 	Y = math.max(4, math.min(vh - H - 4, Y))
 	HUD.x, HUD.y, HUD.h = X, Y, H
 
-	-- Outer shell & header
 	setRect(HUD.bg, X, Y, W, H, true)
 	setRect(HUD.border, X, Y, W, H, true)
 	setRect(HUD.header, X + 1, Y + 1, W - 2, HUD.headerHeight - 1, true)
@@ -1770,12 +1690,10 @@ local function layoutHUDGeometry(vw, vh)
 	local bw = W - 20
 	local cy = Y + HUD.headerHeight + 8
 
-	-- Platform label
 	HUD.seatTxt.Position = Vector2.new(bx + 2, cy)
 	HUD.seatTxt.Visible = true
 	cy = cy + 20
 
-	-- Weapon dropdown & Auto buttons
 	local wepW = math.floor(bw * 0.66) - 4
 	local autoW = bw - wepW - 6
 	setRect(HUD.weaponBg, bx, cy, wepW, 26, true)
@@ -1814,7 +1732,6 @@ local function layoutHUDGeometry(vw, vh)
 		hideWepDropdown()
 	end
 
-	-- Speed fine-tune (full width)
 	local btnW = 54
 	local valW = bw - (btnW * 2) - 8
 	local valX = bx + btnW + 4
@@ -1840,7 +1757,6 @@ local function layoutHUDGeometry(vw, vh)
 	HUD.hitboxes.spdPlus = { x = plusX, y = cy, w = btnW, h = 24 }
 	cy = cy + 32
 
-	-- Telemetry card
 	local teleH = 80
 	setRect(HUD.teleBg, bx, cy, bw, teleH, true)
 	setRect(HUD.teleBdr, bx, cy, bw, teleH, true)
@@ -1849,7 +1765,6 @@ local function layoutHUDGeometry(vw, vh)
 	end
 	cy = cy + teleH + 8
 
-	-- Target selector dropdown trigger
 	local dropH = 26
 	setRect(HUD.dropBg, bx, cy, bw, dropH, true)
 	setRect(HUD.dropBdr, bx, cy, bw, dropH, true)
@@ -1862,7 +1777,7 @@ local function layoutHUDGeometry(vw, vh)
 	cy = cy + dropH + 8
 
 	if dropOpen then
-		-- Segmented filter bar (4 tabs: All / Ships / Planes / Bases)
+
 		local filterH = 26
 		setRect(HUD.filterTrack, bx, cy, bw, filterH, true)
 		setRect(HUD.filterTrackBdr, bx, cy, bw, filterH, true)
@@ -1900,7 +1815,6 @@ local function layoutHUDGeometry(vw, vh)
 		HUD.hitboxes.filterBase = { x = f4x, y = ty, w = tab4W, h = tabH }
 		cy = cy + filterH + 8
 
-		-- Target list card + fixed row geometry
 		local rowH = 22
 		local rowGap = 3
 		local listH = CONFIG.MaxVisibleRows * (rowH + rowGap) + 7
@@ -1923,7 +1837,6 @@ local function layoutHUDGeometry(vw, vh)
 		hideDropdown()
 	end
 
-	-- Footer divider & legend
 	HUD.footerDiv.From = Vector2.new(X + 1, cy)
 	HUD.footerDiv.To = Vector2.new(X + W - 1, cy)
 	HUD.footerDiv.Visible = true
@@ -1932,11 +1845,9 @@ local function layoutHUDGeometry(vw, vh)
 	HUD.footerTxt.Visible = true
 end
 
--- Called at ~5 Hz (or immediately on click/hotkey) with dirty-checked setters
 local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos, solution, errMsg)
 	local isLocked = (targetEntry ~= nil and targetPos ~= nil)
 
-	-- Header accent + status pill (always visible even when collapsed)
 	local recentHit = isLocked and targetEntry.lastHitTime and ((now - targetEntry.lastHitTime) <= 1.5) and (targetEntry.recentDmg or 0) > 0
 	setColor(HUD.accentBar, "accCol", weapon.color)
 	setColor(HUD.statusPillBg, "pillBg", isLocked and THEME.pillLockedBg or THEME.pillIdleBg)
@@ -1950,7 +1861,6 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 
 	if State.hudCollapsed then return end
 
-	-- Platform & controls
 	setText(HUD.seatTxt, "seatTxt", "PLATFORM  " .. string.sub(State.currentSeatName, 1, 28))
 	setText(HUD.weaponTxt, "wepTxt", weapon.name)
 
@@ -1962,7 +1872,6 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 	setText(HUD.spdValTxt, "spdTxt", weapon.isBomb and "FREEFALL" or string.format("%d st/s", weapon.speed))
 	setColor(HUD.spdValTxt, "spdCol", (not weapon.isBomb and spdDelta ~= 0) and THEME.textWarn or THEME.textAccent)
 
-	-- Weapon dropdown rows (only update when open)
 	if State.weaponDropdownOpen then
 		for i = 1, #HUD.wepRows do
 			local row = HUD.wepRows[i]
@@ -1975,7 +1884,6 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 		end
 	end
 
-	-- Telemetry card
 	local l1, l2, l3, l4
 	local c1, c2, c3, c4 = THEME.textPrimary, THEME.textSecondary, THEME.textAccent, THEME.textPrimary
 	if not isLocked then
@@ -2083,7 +1991,6 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 	setText(HUD.teleLines[3], "teleT3", l3); setColor(HUD.teleLines[3], "teleC3", c3); setVis(HUD.teleLines[3], "teleV3", l3 ~= "")
 	setText(HUD.teleLines[4], "teleT4", l4); setColor(HUD.teleLines[4], "teleC4", c4); setVis(HUD.teleLines[4], "teleV4", l4 ~= "")
 
-	-- Target dropdown summary label
 	local dropStr
 	if isLocked then
 		dropStr = string.format("TARGET: %s (%.0fst)", string.sub(targetEntry.name, 1, 14), targetEntry.cachedDist or 0)
@@ -2093,7 +2000,6 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 	setText(HUD.dropTxt, "dropTxt", dropStr)
 	setColor(HUD.dropTxt, "dropCol", isLocked and THEME.textSuccess or THEME.textSecondary)
 
-	-- Filter tabs (only update colors when dropdown is open)
 	if State.dropdownOpen then
 		local isAll = (State.filter == "All")
 		local isShip = (State.filter == "Ship")
@@ -2110,7 +2016,6 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 	end
 end
 
--- Decoupled target list row refresh (~1.25 Hz or on filter/selection change)
 local function updateHUDTargetList()
 	if State.hudCollapsed or not State.dropdownOpen then return end
 
@@ -2149,9 +2054,6 @@ local function updateHUDTargetList()
 	end
 end
 
---------------------------------------------------------------------------------
--- INPUT HANDLING (EDGE-TRIGGERED VK KEYS + MOUSE CLICKS ON DRAWING HUD)
---------------------------------------------------------------------------------
 local prevKeyState = {}
 local prevMouse1 = false
 
@@ -2280,7 +2182,6 @@ local function sortByCachedDist(a, b)
 	return (a.cachedDist or 1e9) < (b.cachedDist or 1e9)
 end
 
--- Refreshes unselected target distances/speeds and sorts State.filteredSnapshot in-place
 local function refreshFilteredTargets(originPos)
 	local out = State.filteredSnapshot
 	local n = 0
@@ -2371,9 +2272,6 @@ local function lockTargetNearestToCursor(vw, vh)
 	end
 end
 
---------------------------------------------------------------------------------
--- 3D -> 2D OVERLAY RENDERER (CALLED INSIDE RenderStepped, LOCKED TARGET ONLY)
---------------------------------------------------------------------------------
 local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, solution, weapon)
 	local hasTarget = (targetEntry ~= nil and tPos ~= nil)
 	local isDumbOverlay = ((weapon.isBomb or weapon.isFixedForward or weapon.isTorpedo) and solution ~= nil and not hasTarget)
@@ -2384,7 +2282,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 
 	Overlay.isVisible = true
 
-	-- Target bracket + live HP bar & hit confirmation (only when a target is locked)
 	if hasTarget then
 		local tScreen, tVis = safeWorldToScreen(tPos, vw, vh)
 		if tVis then
@@ -2404,7 +2301,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 			Overlay.targetLabel.Position = Vector2.new(tScreen.X, tScreen.Y - 32)
 			setVis(Overlay.targetLabel, "tLblV", true)
 
-			-- Color-coded HP bar under target bracket (Size only written when fill width changes)
 			if hpVal >= 0 and (targetEntry.maxHP or 0) > 0 then
 				local hpPct = math.max(0, math.min(1, targetEntry.hp / targetEntry.maxHP))
 				local fillW = math.max(1, math.floor(34 * hpPct + 0.5))
@@ -2471,10 +2367,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 	local col = weapon.color
 	local tof = solution.timeOfFlight
 
-	-- Trajectory arc:
-	--   - Fixed-forward plane guns: draws YOUR PLANE'S ACTUAL curved bullet trajectory along nose LookVector
-	--   - Torpedo: draws multi-segment sea-level bow track so visible segments persist even if bow/end is offscreen
-	--   - Turreted / CCIP weapons: draws ideal intercept / bomb arc (1 line if flat, 12 if curved)
 	local arcVel = (weapon.isFixedForward and solution.actualBulletVel) or solution.launchVel
 	local isMultiSegTorp = (weapon.isTorpedo and solution.seaOrigin ~= nil and solution.actualTorpEnd ~= nil)
 	local segCount = (solution.gravity <= 1e-4 and not isMultiSegTorp) and 1 or CONFIG.ArcSegments
@@ -2531,7 +2423,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 		end
 	end
 
-	-- Hide any leftover segments if switching from curved -> flat
 	if Overlay.activeArcs > segCount then
 		for i = segCount + 1, Overlay.activeArcs do
 			setVis(Overlay.arcLines[i], "arcV" .. i, false)
@@ -2539,10 +2430,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 	end
 	Overlay.activeArcs = segCount
 
-	-- Secondary pip & steering cue:
-	--   - Fixed-forward plane guns: gunPip = bulletAtTof, gunLine = bulletAtTof -> interceptPos
-	--   - Locked CCIP Bomb: gunPip = predicted ship position at impact (futureTargetPos), gunLine = impactPos -> futureTargetPos
-	--   - Turreted AA / Ship Guns: gunLine is handled below as interceptPos -> aimRing tether (no double setVis)
 	local gunLineHandledByTether = (hasTarget and not weapon.isFixedForward and not weapon.isBomb and not weapon.isTorpedo)
 	if weapon.isFixedForward and solution.bulletAtTof then
 		local gpScr, gpVis = safeWorldToScreen(solution.bulletAtTof, vw, vh)
@@ -2619,7 +2506,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 		end
 	end
 
-	-- Target motion lead line (current target pos -> predicted future pos at impact)
 	if hasTarget then
 		local leadB = (solution.mode == "CCIP Bomb" and solution.futureTargetPos) or solution.interceptPos
 		local laScr, laVis = safeWorldToScreen(tPos, vw, vh)
@@ -2636,11 +2522,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 		setVis(Overlay.leadLine, "leadV", false)
 	end
 
-	-- Lead aim reticle (exact 3rd-person Mouse.Hit world point along launchDir):
-	--   - CCIP Bomb / Torpedo / Boresight: impact point directly
-	--   - Turreted Guns (AA, Ship Turret, RPG): solves exact 3rd-person Mouse.Hit point along launchDir
-	--     (intersects SeaLevelY when aiming downward, else the 10000st skybox sphere around camPos)
-	--     so 3rd-person camera parallax never pulls the turret off launchDir.
 	local reticleWorld = solution.aimPos
 	local isBoresight = (solution.mode == "Boresight" or solution.mode == "Boresight Sea")
 	if not weapon.isBomb and not weapon.isTorpedo and not isBoresight and solution.launchDir then
@@ -2654,10 +2535,10 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 			end
 		end
 		if not usedSea then
-			-- Solve |originPos + ld * s - camPos| = 10000 so Mouse.Hit lands dead-on reticleWorld
+
 			local oc = originPos - camPos
 			local b = oc:Dot(ld)
-			local c = oc:Dot(oc) - 1e8 -- 10000^2
+			local c = oc:Dot(oc) - 1e8
 			local disc = b * b - c
 			local sSky = (disc >= 0) and (-b + math.sqrt(disc)) or 10000
 			if sSky < 100 then sSky = 10000 end
@@ -2676,8 +2557,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 		setColor(Overlay.aimDot, "dotC", retCol)
 		setVis(Overlay.aimDot, "dotV", true)
 
-		-- For AA / Ship Turret, if 3rd-person parallax/elevation separates aimRing from interceptPos,
-		-- draw a subtle tether line from interceptPos -> aimRing so it never looks like a disconnected double aim
 		if gunLineHandledByTether then
 			local ipScr, ipVis = safeWorldToScreen(solution.interceptPos, vw, vh)
 			if ipVis then
@@ -2742,9 +2621,6 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 	end
 end
 
---------------------------------------------------------------------------------
--- TEARDOWN / STOP SWITCH
---------------------------------------------------------------------------------
 local renderConn = nil
 
 local function stopScript()
@@ -2766,14 +2642,11 @@ end
 
 _G.NavWarfareStop = stopScript
 
---------------------------------------------------------------------------------
--- START COLLECTOR + RENDERER
---------------------------------------------------------------------------------
 task.spawn(function()
 	local lastScan = 0
 	while State.running do
 		local now = tick()
-		-- Defer Workspace scans while player is actively firing (F) to prevent stutter
+
 		local firing = isrbxactive() and iskeypressed(CONFIG.FireKey)
 		if firing and (now - lastScan) < CONFIG.MaxFireDefer then
 			task.wait(0.15)
@@ -2796,7 +2669,6 @@ renderConn = RunService.RenderStepped:Connect(function()
 	local vh = (vp and vp.Y > 0) and vp.Y or 1080
 	local now = tick()
 
-	-- 1. Read camera pos, shooter origin & velocity, and cached ping (~2 Hz)
 	local camPos = cam.Position
 	if not isValidVec3(camPos) then camPos = Vector3.zero end
 
@@ -2810,10 +2682,6 @@ renderConn = RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- Exact per-frame ship GunNum -> Turret.ID mapping (verified from game Control script):
-	--   Submarine : main = Torpedo (6), origin = MainBody
-	--   GunNum 0  : Driver's Main Cannon (seatless non-AA Turret: Battleship ID 5, Carrier ID 4, etc.) -> Ship Turret (2)
-	--   GunNum k  : Exact AA Turret with ID == k (Battleship 1..2, Carrier 1..3, Cruiser/Destroyer 1) -> AA Gun (1)
 	local activeShipTurret = nil
 
 	if State.shipVehAddr ~= nil then
@@ -2902,7 +2770,6 @@ renderConn = RunService.RenderStepped:Connect(function()
 	end
 	local shooterVel = safePartVel(State.shooterVelPart) or Vector3.zero
 
-	-- 2. Handle hotkeys & HUD mouse clicks (throttled to ~40 Hz, mouse1 only over HUD)
 	if now - State.lastInputPoll >= CONFIG.InputPollInterval then
 		State.lastInputPoll = now
 		if isrbxactive() then
@@ -2977,7 +2844,6 @@ renderConn = RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- 3. Update static HUD geometry ONLY when viewport, collapse, or dropdown state changed
 	if State.hudLayoutDirty or vw ~= State.lastViewportW or vh ~= State.lastViewportH
 		or State.hudCollapsed ~= State.lastCollapsed
 		or State.dropdownOpen ~= State.lastDropdownOpen
@@ -2993,20 +2859,18 @@ renderConn = RunService.RenderStepped:Connect(function()
 		State.listDirty = true
 	end
 
-	-- 4. Resolve pending cursor lock (requires WorldToScreen inside RenderStepped)
 	if State.pendingLockCursor then
 		State.pendingLockCursor = false
 		refreshFilteredTargets(originPos)
 		lockTargetNearestToCursor(vw, vh)
 	end
 
-	-- 5. Per-frame kinematics ONLY for the locked target + ballistic solution
 	local targetEntry = State.selectedAddr and State.targetMap[State.selectedAddr] or nil
 	local tPos = nil
 	local solution, errMsg = nil, nil
 
 	if targetEntry and targetEntry.mainPart then
-		-- Per-frame locked-target HP & hit-delta detection
+
 		if targetEntry.hpObj then
 			local ok, curHP = pcall(readVal, targetEntry.hpObj)
 			if ok and type(curHP) == "number" then
@@ -3054,7 +2918,7 @@ renderConn = RunService.RenderStepped:Connect(function()
 				end
 			end
 			if isFreshLock then
-				-- First frame after locking a target: snap velocity & zero acceleration to avoid lead spikes
+
 				targetEntry.velocity = rawVel
 				targetEntry.smoothedVel = rawVel
 				targetEntry.prevSmoothedVel = rawVel
@@ -3064,7 +2928,7 @@ renderConn = RunService.RenderStepped:Connect(function()
 				local prevVel = targetEntry.smoothedVel
 				targetEntry.velocity = rawVel
 				targetEntry.smoothedVel = prevVel:Lerp(rawVel, alpha)
-				-- Estimate clamped turning acceleration for moving planes
+
 				if targetEntry.kind == "Plane" and targetEntry.smoothedVel.Magnitude > 20 then
 					local rawAcc = (targetEntry.smoothedVel - prevVel) / dt
 					local accMag = rawAcc.Magnitude
@@ -3084,7 +2948,7 @@ renderConn = RunService.RenderStepped:Connect(function()
 			local dist = (tPos - originPos).Magnitude
 			targetEntry.cachedDist = dist
 			local g = CONFIG.Gravity * weapon.gravityScale
-			-- Advance target position by one-way ping + server-spawn/interpolation delay
+
 			local leadDelay = State.pingSec * CONFIG.PingCompScale + CONFIG.BaseLatencySec
 			local predTargetPos = tPos + targetEntry.smoothedVel * leadDelay
 			local targetAccel = (targetEntry.kind == "Plane") and targetEntry.smoothedAccel or nil
@@ -3095,7 +2959,7 @@ renderConn = RunService.RenderStepped:Connect(function()
 				solution, errMsg = Trajectory.solveBombCCIP(originPos, shooterVel, predTargetPos, targetEntry.smoothedVel, g)
 			elseif weapon.isTorpedo then
 				solution, errMsg = Trajectory.solveTorpedoIntercept(originPos, predTargetPos, targetEntry.smoothedVel, weapon.speed, weapon.maxRange)
-				-- Also project actual submarine/bomber bow torpedo track along MainBody LookVector
+
 				if solution then
 					local bowDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
 					if bowDir then
@@ -3109,13 +2973,13 @@ renderConn = RunService.RenderStepped:Connect(function()
 					end
 				end
 			else
-				-- Per-ship-class waterline-to-hull-center Y offset when targeting ships
+
 				local yOff = (targetEntry.kind == "Ship") and (CONFIG.ShipAimYOffset[targetEntry.name] or 4) or 0
 				local aimTargetPos = (yOff ~= 0) and (predTargetPos + Vector3.new(0, yOff, 0)) or predTargetPos
 				solution, errMsg = Trajectory.solveBallisticIntercept(
 					originPos, shooterVel, aimTargetPos, targetEntry.smoothedVel, weapon.speed, g, weapon.inheritVelocity, targetAccel
 				)
-				-- For fixed-forward plane cannons, compute actual bullet trajectory along MainBody LookVector
+
 				if solution and weapon.isFixedForward then
 					local noseDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
 					if not noseDir then
@@ -3125,7 +2989,7 @@ renderConn = RunService.RenderStepped:Connect(function()
 						end
 					end
 					if noseDir then
-						-- Auto-flip if a seat/part is mounted backwards relative to plane velocity
+
 						if shooterVel.Magnitude > 30 and noseDir:Dot(shooterVel.Unit) < -0.5 then
 							noseDir = -noseDir
 						end
@@ -3144,11 +3008,11 @@ renderConn = RunService.RenderStepped:Connect(function()
 			State.listDirty = true
 		end
 	elseif weapon.isBomb then
-		-- Dumb-fire CCIP prediction onto sea level without a locked target
+
 		local g = CONFIG.Gravity * weapon.gravityScale
 		solution, errMsg = Trajectory.solveBombCCIP(originPos, shooterVel, nil, nil, g)
 	elseif weapon.isTorpedo then
-		-- Dumb-fire torpedo bow track along submarine/plane MainBody LookVector without a locked target
+
 		local bowDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
 		if not bowDir then
 			local ok, clv = pcall(readLookVec, cam)
@@ -3160,7 +3024,7 @@ renderConn = RunService.RenderStepped:Connect(function()
 			solution, errMsg = Trajectory.solveTorpedoDumb(originPos, bowDir, weapon.speed, weapon.maxRange)
 		end
 	elseif weapon.isFixedForward then
-		-- Dumb-fire boresight trajectory along plane nose LookVector without a locked target
+
 		local noseDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
 		if not noseDir then
 			local ok, clv = pcall(readLookVec, cam)
@@ -3179,17 +3043,14 @@ renderConn = RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- 6. Render 3D->2D overlay for locked target or dumb-fire CCIP / boresight
 	renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, solution, weapon)
 
-	-- 7. Throttled (~5 Hz) or event-driven HUD telemetry refresh
 	if State.hudDirty or (now - State.lastHudRefresh >= CONFIG.HudRefreshInterval) then
 		State.hudDirty = false
 		State.lastHudRefresh = now
 		updateHUDTelemetry(now, originPos, weapon, targetEntry, tPos, solution, errMsg)
 	end
 
-	-- 8. Decoupled (~1.25 Hz) or event-driven HUD target list scan/sort/row refresh (only when dropdown open)
 	if not State.hudCollapsed and State.dropdownOpen and (State.listDirty or (now - State.lastListRefresh >= CONFIG.ListRefreshInterval)) then
 		State.listDirty = false
 		State.lastListRefresh = now
