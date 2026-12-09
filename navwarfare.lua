@@ -104,7 +104,7 @@ local CONFIG = {
 			maxRange = 8000,
 			isBomb = false,
 			color = Color3.fromRGB(255, 185, 65),
-			seatKeywords = { "battleship", "carrier", "cruiser", "destroyer", "submarine", "cannon", "battery", "artillery" },
+			seatKeywords = { "battleship", "carrier", "cruiser", "destroyer", "cannon", "battery", "artillery" },
 		},
 		{
 			id = "PlaneMG",
@@ -150,7 +150,7 @@ local CONFIG = {
 			isBomb = false,
 			isTorpedo = true,
 			color = Color3.fromRGB(65, 225, 235),
-			seatKeywords = { "torpedo" },
+			seatKeywords = { "submarine", "torpedo" },
 		},
 	},
 }
@@ -665,6 +665,35 @@ function Trajectory.solveTorpedoIntercept(shooterPos, targetPos, targetVel, torp
 		elevationDeg = 0,
 		gravity = 0,
 		distance = dist,
+	}, nil
+end
+
+function Trajectory.solveTorpedoDumb(originPos, forwardDir, torpSpeed, maxRange)
+	if not forwardDir or torpSpeed <= 0 then
+		return nil, "No heading"
+	end
+	local horiz = Vector3.new(forwardDir.X, 0, forwardDir.Z)
+	if horiz.Magnitude < 1e-4 then
+		return nil, "No horizontal heading"
+	end
+	horiz = horiz.Unit
+	local seaY = CONFIG.SeaLevelY
+	local sPos = Vector3.new(originPos.X, seaY, originPos.Z)
+	local runDist = math.min(maxRange or 5000, 3000)
+	local tRun = runDist / torpSpeed
+	local endPos = sPos + horiz * runDist
+	return {
+		mode = "Torpedo Track",
+		timeOfFlight = tRun,
+		interceptPos = endPos,
+		aimPos = endPos,
+		seaOrigin = sPos,
+		actualTorpEnd = endPos,
+		launchVel = horiz * torpSpeed,
+		launchDir = horiz,
+		elevationDeg = 0,
+		gravity = 0,
+		distance = runDist,
 	}, nil
 end
 
@@ -2025,6 +2054,15 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 			c2 = THEME.textPrimary
 			c3 = THEME.textSuccess
 			c4 = THEME.textMuted
+		elseif weapon.isTorpedo and solution then
+			l1 = "TORPEDO DUMB-FIRE (BOW TRACK)"
+			l2 = string.format("DEPTH %-4.0f st |  RUN %.1fs", originPos.Y - CONFIG.SeaLevelY, solution.timeOfFlight)
+			l3 = string.format("TRACK RANGE: %.0f st", solution.distance or 0)
+			l4 = "Press [T] to lock a ship for lead."
+			c1 = THEME.textAccent
+			c2 = THEME.textPrimary
+			c3 = THEME.textSuccess
+			c4 = THEME.textMuted
 		else
 			l1 = "STANDBY -- NO TARGET LOCKED"
 			l2 = "Aim near a vessel & press [T]"
@@ -2068,9 +2106,15 @@ local function updateHUDTelemetry(now, originPos, weapon, targetEntry, targetPos
 				l4 = string.format("OFF-BORE %.0f st %s", solution.gunMissDistance, onTarget and "[ON TARGET]" or "")
 				c4 = onTarget and THEME.textSuccess or THEME.textWarn
 			elseif solution.mode == "Torpedo" then
+				local aligned = (solution.torpMissDistance ~= nil and solution.torpMissDistance < 40)
 				l3 = string.format("TORPEDO    |  ToF %.1fs", solution.timeOfFlight)
-				l4 = string.format("RUN %.0f st  LEAD %.0f,%.0f", solution.distance or 0, solution.aimPos.X, solution.aimPos.Z)
-				c4 = THEME.textAccent
+				if solution.torpMissDistance ~= nil then
+					l4 = string.format("OFF-BOW %.0f st %s", solution.torpMissDistance, aligned and "[FIRE NOW]" or "")
+					c4 = aligned and THEME.textSuccess or THEME.textWarn
+				else
+					l4 = string.format("RUN %.0f st  LEAD %.0f,%.0f", solution.distance or 0, solution.aimPos.X, solution.aimPos.Z)
+					c4 = THEME.textAccent
+				end
 			else
 				l3 = string.format("%-10s |  ToF %.2fs", string.upper(solution.mode), solution.timeOfFlight)
 				l4 = string.format("ELV %5.1f deg  LEAD %.0f,%.0f,%.0f", solution.elevationDeg, solution.aimPos.X, solution.aimPos.Y, solution.aimPos.Z)
@@ -2381,7 +2425,7 @@ end
 --------------------------------------------------------------------------------
 local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, solution, weapon)
 	local hasTarget = (targetEntry ~= nil and tPos ~= nil)
-	local isDumbOverlay = ((weapon.isBomb or weapon.isFixedForward) and solution ~= nil and not hasTarget)
+	local isDumbOverlay = ((weapon.isBomb or weapon.isFixedForward or weapon.isTorpedo) and solution ~= nil and not hasTarget)
 	if not hasTarget and not isDumbOverlay then
 		hideOverlay()
 		return
@@ -2483,7 +2527,9 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 	local segCount = (solution.gravity <= 1e-4) and 1 or CONFIG.ArcSegments
 	if segCount == 1 then
 		local startWorld = solution.seaOrigin or originPos
-		local endWorld = (weapon.isFixedForward and solution.bulletAtTof) or solution.interceptPos
+		local endWorld = (weapon.isFixedForward and solution.bulletAtTof)
+			or (weapon.isTorpedo and solution.actualTorpEnd)
+			or solution.interceptPos
 		local p0, v0 = safeWorldToScreen(startWorld, vw, vh)
 		local p1, v1 = safeWorldToScreen(endWorld, vw, vh)
 		local seg = Overlay.arcLines[1]
@@ -2544,6 +2590,26 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 				else
 					setVis(Overlay.gunLine, "gunLineV", false)
 				end
+			else
+				setVis(Overlay.gunLine, "gunLineV", false)
+			end
+		else
+			setVis(Overlay.gunPip, "gunPipV", false)
+			setVis(Overlay.gunLine, "gunLineV", false)
+		end
+	elseif weapon.isTorpedo and hasTarget and solution.actualTorpEnd then
+		local tpScr, tpVis = safeWorldToScreen(solution.actualTorpEnd, vw, vh)
+		if tpVis then
+			local aligned = (solution.torpMissDistance or 999) < 40
+			Overlay.gunPip.Position = tpScr
+			setColor(Overlay.gunPip, "gunPipC", aligned and THEME.textSuccess or col)
+			setVis(Overlay.gunPip, "gunPipV", true)
+			local ipScr, ipVis = safeWorldToScreen(solution.interceptPos, vw, vh)
+			if ipVis then
+				Overlay.gunLine.From = tpScr
+				Overlay.gunLine.To = ipScr
+				setColor(Overlay.gunLine, "gunLineC", aligned and THEME.textSuccess or THEME.textWarn)
+				setVis(Overlay.gunLine, "gunLineV", true)
 			else
 				setVis(Overlay.gunLine, "gunLineV", false)
 			end
@@ -2661,7 +2727,7 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 			aimKey = math.floor(tof * 10 + 0.5) * 100000 + math.floor((solution.missDistance or 0) + 0.5)
 		elseif modeTag == "CCIP Dumb" then
 			aimKey = math.floor(tof * 10 + 0.5)
-		elseif modeTag == "Torpedo" then
+		elseif modeTag == "Torpedo" or modeTag == "Torpedo Track" then
 			aimKey = math.floor(tof * 10 + 0.5) * 10000 + math.floor((solution.distance or 0) * 0.1 + 0.5)
 		elseif isBoresight then
 			aimKey = math.floor(tof * 10 + 0.5) * 10000 + math.floor((solution.distance or 0) * 0.1 + 0.5)
@@ -2678,6 +2744,8 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 				aimText = string.format("CCIP %.1fs", tof)
 			elseif modeTag == "Torpedo" then
 				aimText = string.format("TORP %.1fs (%.0fst)", tof, solution.distance or 0)
+			elseif modeTag == "Torpedo Track" then
+				aimText = string.format("TORP %.0fst", solution.distance or 0)
 			elseif modeTag == "Boresight Sea" then
 				aimText = string.format("SEA %.1fs (%.0fst)", tof, solution.distance or 0)
 			elseif modeTag == "Boresight" then
@@ -3122,6 +3190,19 @@ renderConn = RunService.RenderStepped:Connect(function()
 				solution, errMsg = Trajectory.solveBombCCIP(originPos, shooterVel, predTargetPos, targetEntry.smoothedVel, g)
 			elseif weapon.isTorpedo then
 				solution, errMsg = Trajectory.solveTorpedoIntercept(originPos, predTargetPos, targetEntry.smoothedVel, weapon.speed, weapon.maxRange)
+				-- Also project actual submarine/bomber bow torpedo track along MainBody LookVector
+				if solution then
+					local bowDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
+					if bowDir then
+						local hBow = Vector3.new(bowDir.X, 0, bowDir.Z)
+						if hBow.Magnitude > 1e-4 then
+							hBow = hBow.Unit
+							local torpAtTof = solution.seaOrigin + hBow * (weapon.speed * solution.timeOfFlight)
+							solution.actualTorpEnd = torpAtTof
+							solution.torpMissDistance = (torpAtTof - solution.interceptPos).Magnitude
+						end
+					end
+				end
 			else
 				-- Per-ship-class waterline-to-hull-center Y offset when targeting ships
 				local yOff = (targetEntry.kind == "Ship") and (CONFIG.ShipAimYOffset[targetEntry.name] or 4) or 0
@@ -3161,6 +3242,18 @@ renderConn = RunService.RenderStepped:Connect(function()
 		-- Dumb-fire CCIP prediction onto sea level without a locked target
 		local g = CONFIG.Gravity * weapon.gravityScale
 		solution, errMsg = Trajectory.solveBombCCIP(originPos, shooterVel, nil, nil, g)
+	elseif weapon.isTorpedo then
+		-- Dumb-fire torpedo bow track along submarine/plane MainBody LookVector without a locked target
+		local bowDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
+		if not bowDir then
+			local ok, clv = pcall(readLookVec, cam)
+			if ok and isValidVec3(clv) and clv.Magnitude > 1e-4 then
+				bowDir = clv.Unit
+			end
+		end
+		if bowDir then
+			solution, errMsg = Trajectory.solveTorpedoDumb(originPos, bowDir, weapon.speed, weapon.maxRange)
+		end
 	elseif weapon.isFixedForward then
 		-- Dumb-fire boresight trajectory along plane nose LookVector without a locked target
 		local noseDir = safePartLookVec(State.shooterVelPart) or safePartLookVec(State.shooterPart)
