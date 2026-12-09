@@ -2522,9 +2522,11 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 
 	-- Trajectory arc:
 	--   - Fixed-forward plane guns: draws YOUR PLANE'S ACTUAL curved bullet trajectory along nose LookVector
+	--   - Torpedo: draws multi-segment sea-level bow track so visible segments persist even if bow/end is offscreen
 	--   - Turreted / CCIP weapons: draws ideal intercept / bomb arc (1 line if flat, 12 if curved)
 	local arcVel = (weapon.isFixedForward and solution.actualBulletVel) or solution.launchVel
-	local segCount = (solution.gravity <= 1e-4) and 1 or CONFIG.ArcSegments
+	local isMultiSegTorp = (weapon.isTorpedo and solution.seaOrigin ~= nil and solution.actualTorpEnd ~= nil)
+	local segCount = (solution.gravity <= 1e-4 and not isMultiSegTorp) and 1 or CONFIG.ArcSegments
 	if segCount == 1 then
 		local startWorld = solution.seaOrigin or originPos
 		local endWorld = (weapon.isFixedForward and solution.bulletAtTof)
@@ -2540,6 +2542,24 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 			setVis(seg, "arcV1", true)
 		else
 			setVis(seg, "arcV1", false)
+		end
+	elseif isMultiSegTorp then
+		local sStart = solution.seaOrigin
+		local sDelta = solution.actualTorpEnd - sStart
+		local prevScreen, prevVis = safeWorldToScreen(sStart, vw, vh)
+		for i = 1, segCount do
+			local currWorld = sStart + sDelta * (i / segCount)
+			local currScreen, currVis = safeWorldToScreen(currWorld, vw, vh)
+			local seg = Overlay.arcLines[i]
+			if prevVis and currVis then
+				seg.From = prevScreen
+				seg.To = currScreen
+				setColor(seg, "arcC" .. i, col)
+				setVis(seg, "arcV" .. i, true)
+			else
+				setVis(seg, "arcV" .. i, false)
+			end
+			prevScreen, prevVis = currScreen, currVis
 		end
 	else
 		local prevScreen, prevVis = safeWorldToScreen(originPos, vw, vh)
@@ -2597,19 +2617,23 @@ local function renderOverlay(now, vw, vh, camPos, originPos, targetEntry, tPos, 
 			setVis(Overlay.gunPip, "gunPipV", false)
 			setVis(Overlay.gunLine, "gunLineV", false)
 		end
-	elseif weapon.isTorpedo and hasTarget and solution.actualTorpEnd then
+	elseif weapon.isTorpedo and solution.actualTorpEnd then
 		local tpScr, tpVis = safeWorldToScreen(solution.actualTorpEnd, vw, vh)
 		if tpVis then
-			local aligned = (solution.torpMissDistance or 999) < 40
+			local aligned = hasTarget and ((solution.torpMissDistance or 999) < 40)
 			Overlay.gunPip.Position = tpScr
 			setColor(Overlay.gunPip, "gunPipC", aligned and THEME.textSuccess or col)
 			setVis(Overlay.gunPip, "gunPipV", true)
-			local ipScr, ipVis = safeWorldToScreen(solution.interceptPos, vw, vh)
-			if ipVis then
-				Overlay.gunLine.From = tpScr
-				Overlay.gunLine.To = ipScr
-				setColor(Overlay.gunLine, "gunLineC", aligned and THEME.textSuccess or THEME.textWarn)
-				setVis(Overlay.gunLine, "gunLineV", true)
+			if hasTarget then
+				local ipScr, ipVis = safeWorldToScreen(solution.interceptPos, vw, vh)
+				if ipVis then
+					Overlay.gunLine.From = tpScr
+					Overlay.gunLine.To = ipScr
+					setColor(Overlay.gunLine, "gunLineC", aligned and THEME.textSuccess or THEME.textWarn)
+					setVis(Overlay.gunLine, "gunLineV", true)
+				else
+					setVis(Overlay.gunLine, "gunLineV", false)
+				end
 			else
 				setVis(Overlay.gunLine, "gunLineV", false)
 			end
@@ -2855,8 +2879,10 @@ renderConn = RunService.RenderStepped:Connect(function()
 			end
 		end
 
+		local isSubmarine = (State.shipVehName == "Submarine")
 		if State.autoWeapon and not State.hasToolOverride then
-			local desiredIdx = shipIsAA and 1 or 2
+			local mainIdx = isSubmarine and 6 or 2 -- Submarine main weapon is Torpedo (6), surface ships use ShipTurret (2)
+			local desiredIdx = shipIsAA and 1 or mainIdx
 			if State.weaponIndex ~= desiredIdx then
 				State.weaponIndex = desiredIdx
 				State.hudDirty = true
@@ -2962,7 +2988,9 @@ renderConn = RunService.RenderStepped:Connect(function()
 
 		if not State.hasToolOverride then
 			local liveLabel
-			if activeShipTurret then
+			if isSubmarine and not shipIsAA then
+				liveLabel = "Torpedo (Submarine)"
+			elseif activeShipTurret then
 				liveLabel = string.format("Turret #%d [%s] (%s)", activeShipTurret.id, activeShipTurret.isAA and "AA" or "MAIN", State.shipVehName or "Ship")
 			else
 				liveLabel = string.format("%s (%s)", shipIsAA and "Ship AA" or "Main Guns", State.shipVehName or "Ship")
@@ -2981,6 +3009,11 @@ renderConn = RunService.RenderStepped:Connect(function()
 		local hp = safePartPos(State.shooterHrp)
 		if hp then
 			originPos = hp + Vector3.new(0, 1.5, 0)
+		end
+	elseif weapon.id == "Torpedo" and State.shooterVelPart then
+		local vpPos = safePartPos(State.shooterVelPart)
+		if vpPos then
+			originPos = vpPos
 		end
 	elseif activeShipTurret and ((weapon.id == "AA" and activeShipTurret.isAA) or (weapon.id == "ShipTurret" and not activeShipTurret.isAA)) then
 		local tp = safePartPos(activeShipTurret.origin)
