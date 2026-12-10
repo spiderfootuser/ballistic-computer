@@ -1,4 +1,3 @@
----LEFTARROW Toggles CCIP & Gun Pip.
 if type(_G.NavWarfareStop) == "function" then
 	pcall(_G.NavWarfareStop)
 end
@@ -192,7 +191,10 @@ local State = {
 	shooterPart = nil,
 	shipDriverMainTurret = nil,
 	shipTurretsById = nil,
+	shipTurretsByAddr = nil,
+	shipTurrets = nil,
 	shipGunNumObj = nil,
+	myOccToken = nil,
 	shipVehAddr = nil,
 	shipVehName = nil,
 	planeVehAddr = nil,
@@ -725,6 +727,9 @@ local VEHICLE_KINDS = {
 
 local function readVal(o) return o.Value end
 local function readSitProp(h) return h.Sit end
+local function readCamSubject(c) return c.CameraSubject end
+local function readParent(o) return o.Parent end
+local function readAddr(o) return o.Address end
 
 local function safeReadVal(o)
 	if not o then return nil end
@@ -738,6 +743,90 @@ local function isPlayerSeated(char)
 	if not hum then return false end
 	local ok, sit = pcall(readSitProp, hum)
 	return ok and sit == true
+end
+
+local function getControlOccToken(char)
+	local ctrl = nil
+	if LocalPlayer then
+		local bp = LocalPlayer:FindFirstChild("Backpack")
+		if bp then
+			ctrl = bp:FindFirstChild("Control")
+		end
+	end
+	if not ctrl and char then
+		ctrl = char:FindFirstChild("Control")
+	end
+	if not ctrl then return nil, false end
+	local val = safeReadVal(ctrl:FindFirstChild("Occupant"))
+	if type(val) == "string" and val ~= "" then
+		return val, true
+	end
+	return nil, true
+end
+
+local function isMyOccVal(val, lpName, ctrlOcc)
+	if type(val) ~= "string" or val == "" then return false end
+	if lpName and lpName ~= "" and val == lpName then return true end
+	if ctrlOcc and ctrlOcc ~= "" and val == ctrlOcc then return true end
+	return false
+end
+
+local function isOtherOccVal(val, lpName, ctrlOcc)
+	if type(val) ~= "string" or val == "" then return false end
+	return not isMyOccVal(val, lpName, ctrlOcc)
+end
+
+local function isTurretOccupiedByOther(entry, lpName, ctrlOcc)
+	if not entry then return false end
+	local sOcc = safeReadVal(entry.seatOccObj)
+	if isOtherOccVal(sOcc, lpName, ctrlOcc) then
+		return true
+	end
+	local tOcc = safeReadVal(entry.turretOccObj)
+	if isOtherOccVal(tOcc, lpName, ctrlOcc) then
+		if Players and Players:FindFirstChild(tOcc) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isTurretOwnedByMe(entry, lpName, ctrlOcc)
+	if not entry then return false end
+	local sOcc = safeReadVal(entry.seatOccObj)
+	if isMyOccVal(sOcc, lpName, ctrlOcc) then
+		return true
+	end
+	if isOtherOccVal(sOcc, lpName, ctrlOcc) then
+		return false
+	end
+	local tOcc = safeReadVal(entry.turretOccObj)
+	if isMyOccVal(tOcc, lpName, ctrlOcc) then
+		return true
+	end
+	return false
+end
+
+local function findCameraSubjectTurret(cam, turretsByAddr)
+	if not cam or not turretsByAddr then return nil end
+	local ok, subj = pcall(readCamSubject, cam)
+	if not ok or not subj then return nil end
+	local cur = subj
+	for _ = 1, 4 do
+		if not cur then break end
+		local okA, addr = pcall(readAddr, cur)
+		if okA and addr and turretsByAddr[addr] then
+			return turretsByAddr[addr]
+		end
+		local okP, par = pcall(readParent, cur)
+		if not okP then break end
+		cur = par
+	end
+	return nil
+end
+
+local function sortTurretsById(a, b)
+	return (a.id or 0) < (b.id or 0)
 end
 
 local function getTurretOriginPart(t)
@@ -791,11 +880,11 @@ local function isAATurretModel(t)
 	return false
 end
 
-local function findOccupiedTurret(container, lpName, hrpPos, defaultIsAA, playerSeated)
+local function findOccupiedTurret(container, lpName, ctrlOcc, hrpPos, defaultIsAA, canProximity, cam)
 	local sub = container:GetChildren()
-	local bestOrigin = nil
-	local bestIsAA = false
-	local bestDist = 6.5
+	local turrets = {}
+	local turretsByAddr = nil
+	local directSeat = container:FindFirstChild("SBTurretSeat")
 
 	for j = 1, #sub do
 		local t = sub[j]
@@ -803,26 +892,92 @@ local function findOccupiedTurret(container, lpName, hrpPos, defaultIsAA, player
 			local seat = t:FindFirstChild("SBTurretSeat") or t:FindFirstChild("Seat")
 			local origin = getTurretOriginPart(t) or seat
 			local isAA = isAATurretModel(t) or (defaultIsAA == true)
+			local seatOcc = seat and readValueObj(seat, "Occupant") or nil
+			local turOcc = readValueObj(t, "Occupant")
 
-			if readValueObj(t, "Occupant") == lpName or (seat and readValueObj(seat, "Occupant") == lpName) then
+			if isMyOccVal(seatOcc, lpName, ctrlOcc) then
 				return origin, isAA
 			end
 
-			if playerSeated and hrpPos and seat and isBasePart(seat) then
-				local sp = safePartPos(seat)
-				if sp then
-					local d = (sp - hrpPos).Magnitude
-					if d < bestDist then
-						bestDist = d
-						bestOrigin = origin or seat
-						bestIsAA = isAA
-					end
-				end
+			local item = {
+				origin = origin,
+				seat = seat,
+				isAA = isAA,
+				seatOcc = seatOcc,
+				turOcc = turOcc,
+			}
+			turrets[#turrets + 1] = item
+			local okA, addr = pcall(readAddr, t)
+			if okA and addr then
+				if not turretsByAddr then turretsByAddr = {} end
+				turretsByAddr[addr] = item
 			end
 		end
 	end
 
-	return bestOrigin, bestIsAA
+	if directSeat and isBasePart(directSeat) then
+		local directOcc = readValueObj(directSeat, "Occupant")
+		if isMyOccVal(directOcc, lpName, ctrlOcc) then
+			local gunType = readValueObj(directSeat, "GunType")
+			local isAA = (type(gunType) == "string" and string.upper(gunType) == "AA") or (defaultIsAA == true)
+			local origin = (turrets[1] and turrets[1].origin) or directSeat
+			return origin, isAA
+		end
+	end
+
+	if turretsByAddr then
+		local camItem = findCameraSubjectTurret(cam, turretsByAddr)
+		if camItem and not isOtherOccVal(camItem.seatOcc, lpName, ctrlOcc) then
+			return camItem.origin, camItem.isAA
+		end
+	end
+
+	for j = 1, #turrets do
+		local item = turrets[j]
+		if not isOtherOccVal(item.seatOcc, lpName, ctrlOcc) and isMyOccVal(item.turOcc, lpName, ctrlOcc) then
+			return item.origin, item.isAA
+		end
+	end
+
+	if canProximity and hrpPos then
+		local bestOrigin = nil
+		local bestIsAA = false
+		local bestDist = 6.5
+		for j = 1, #turrets do
+			local item = turrets[j]
+			if item.seat and isBasePart(item.seat)
+				and not isOtherOccVal(item.seatOcc, lpName, ctrlOcc)
+				and not (isOtherOccVal(item.turOcc, lpName, ctrlOcc) and Players and Players:FindFirstChild(item.turOcc)) then
+				local sp = safePartPos(item.seat)
+				if sp then
+					local d = (sp - hrpPos).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestOrigin = item.origin or item.seat
+						bestIsAA = item.isAA
+					end
+				end
+			end
+		end
+		if directSeat and isBasePart(directSeat) then
+			local directOcc = readValueObj(directSeat, "Occupant")
+			if not isOtherOccVal(directOcc, lpName, ctrlOcc) then
+				local sp = safePartPos(directSeat)
+				if sp then
+					local d = (sp - hrpPos).Magnitude
+					if d < bestDist then
+						bestDist = d
+						local gunType = readValueObj(directSeat, "GunType")
+						bestOrigin = (turrets[1] and turrets[1].origin) or directSeat
+						bestIsAA = (type(gunType) == "string" and string.upper(gunType) == "AA") or (defaultIsAA == true)
+					end
+				end
+			end
+		end
+		return bestOrigin, bestIsAA
+	end
+
+	return nil, false
 end
 
 local function collectFrameData()
@@ -832,7 +987,9 @@ local function collectFrameData()
 	local char = LocalPlayer and LocalPlayer.Character
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
 	local hrpPos = safePartPos(hrp)
-	local playerSeated = isPlayerSeated(char)
+	local ctrlOcc, hasCtrl = getControlOccToken(char)
+	local canProximity = isPlayerSeated(char) or hasCtrl
+	local cam = Workspace.CurrentCamera
 	local equippedTool = char and char:FindFirstChildOfClass("Tool")
 
 	local candidates = {}
@@ -842,6 +999,8 @@ local function collectFrameData()
 	local mySeat = nil
 	local myDriverMainTurret = nil
 	local myShipTurretsById = nil
+	local myShipTurretsByAddr = nil
+	local myShipTurrets = nil
 	local myShipGunNumObj = nil
 	local isGunnerTurret = false
 	local gunnerTurretIsAA = false
@@ -860,7 +1019,7 @@ local function collectFrameData()
 					local occ = readValueObj(child, "Occupant")
 					local withinRange = hrpPos and ((pos - hrpPos).Magnitude <= CONFIG.SeatSearchRadius)
 
-					if occ == lpName then
+					if isMyOccVal(occ, lpName, ctrlOcc) then
 						myVehicle = child
 						myVehicleAddr = addr
 						myVehicleMain = mainPart
@@ -871,6 +1030,8 @@ local function collectFrameData()
 						local fallbackMain = nil
 						local fallbackMainId = -1
 						local turretsById = nil
+						local turretsByAddr = nil
+						local turretsList = nil
 						if kind == "Ship" then
 							myShipGunNumObj = child:FindFirstChild("GunNum")
 							local sub = child:GetChildren()
@@ -894,13 +1055,22 @@ local function collectFrameData()
 											origin = base,
 											isAA = isAA,
 											hasSeat = hasSeat,
+											turretOccObj = t:FindFirstChild("Occupant"),
+											seatOccObj = seatChild and seatChild:FindFirstChild("Occupant") or nil,
 										}
 										if not turretsById then turretsById = {} end
 										turretsById[tid] = entry
+										if not turretsList then turretsList = {} end
+										turretsList[#turretsList + 1] = entry
+										local okA, tAddr = pcall(readAddr, t)
+										if okA and tAddr then
+											if not turretsByAddr then turretsByAddr = {} end
+											turretsByAddr[tAddr] = entry
+										end
 										if not isAA then
 											if not hasSeat then
 												driverMain = entry
-											elseif tid > fallbackMainId then
+											elseif tid > fallbackMainId and not isTurretOccupiedByOther(entry, lpName, ctrlOcc) then
 												fallbackMainId = tid
 												fallbackMain = entry
 											end
@@ -908,19 +1078,26 @@ local function collectFrameData()
 									end
 								end
 							end
+							if turretsList and #turretsList > 1 then
+								table.sort(turretsList, sortTurretsById)
+							end
 						end
 						myDriverMainTurret = driverMain or fallbackMain
 						myShipTurretsById = turretsById
+						myShipTurretsByAddr = turretsByAddr
+						myShipTurrets = turretsList
 						mySeat = (myDriverMainTurret and myDriverMainTurret.origin) or child:FindFirstChild("Seat") or mainPart
 					elseif not myVehicle and not isGunnerTurret and withinRange then
 
-						local turretOrigin, turretIsAA = findOccupiedTurret(child, lpName, hrpPos, kind == "Plane", playerSeated)
+						local turretOrigin, turretIsAA = findOccupiedTurret(child, lpName, ctrlOcc, hrpPos, kind == "Plane", canProximity, cam)
 						if turretOrigin then
 							myVehicle = child
 							myVehicleAddr = addr
 							myVehicleMain = mainPart
 							myDriverMainTurret = nil
 							myShipTurretsById = nil
+							myShipTurretsByAddr = nil
+							myShipTurrets = nil
 							myShipGunNumObj = nil
 							mySeat = turretOrigin
 							isGunnerTurret = true
@@ -960,13 +1137,15 @@ local function collectFrameData()
 			if iPos then
 				local addr = child.Address
 				if not myVehicle and not isGunnerTurret and hrpPos and (iPos - hrpPos).Magnitude <= CONFIG.SeatSearchRadius then
-					local turretOrigin, turretIsAA = findOccupiedTurret(child, lpName, hrpPos, false, playerSeated)
+					local turretOrigin, turretIsAA = findOccupiedTurret(child, lpName, ctrlOcc, hrpPos, false, canProximity, cam)
 					if turretOrigin then
 						myVehicle = child
 						myVehicleAddr = addr
 						myVehicleMain = mainPart
 						myDriverMainTurret = nil
 						myShipTurretsById = nil
+						myShipTurretsByAddr = nil
+						myShipTurrets = nil
 						myShipGunNumObj = nil
 						mySeat = turretOrigin
 						isGunnerTurret = true
@@ -1011,7 +1190,10 @@ local function collectFrameData()
 
 	State.shipDriverMainTurret = myDriverMainTurret
 	State.shipTurretsById = myShipTurretsById
+	State.shipTurretsByAddr = myShipTurretsByAddr
+	State.shipTurrets = myShipTurrets
 	State.shipGunNumObj = myShipGunNumObj
+	State.myOccToken = ctrlOcc
 	State.shooterHrp = hrp
 
 	local isPilotingPlane = (myVehicle ~= nil and not isGunnerTurret and VEHICLE_KINDS[myVehicle.Name] == "Plane")
@@ -2705,13 +2887,54 @@ renderConn = RunService.RenderStepped:Connect(function()
 				end
 			end
 		else
-			if gn == 0 then
-				activeShipTurret = State.shipDriverMainTurret
-			elseif State.shipTurretsById and State.shipTurretsById[gn] then
-				activeShipTurret = State.shipTurretsById[gn]
+			local lpName = LocalPlayer and LocalPlayer.Name or ""
+			local ctrlOcc = State.myOccToken
+			local camTurret = findCameraSubjectTurret(cam, State.shipTurretsByAddr)
+			if camTurret and isTurretOccupiedByOther(camTurret, lpName, ctrlOcc) then
+				camTurret = nil
 			end
 
-			local isAA = (gn >= 1) and ((not activeShipTurret) or activeShipTurret.isAA)
+			if camTurret then
+				activeShipTurret = camTurret
+			elseif gn == 0 then
+				activeShipTurret = State.shipDriverMainTurret
+			else
+				local list = State.shipTurrets
+				if list then
+					for i = 1, #list do
+						local e = list[i]
+						if e.isAA and isTurretOwnedByMe(e, lpName, ctrlOcc) then
+							activeShipTurret = e
+							break
+						end
+					end
+				end
+				if not activeShipTurret and State.shipTurretsById then
+					local cand = State.shipTurretsById[gn]
+					if cand and cand.isAA and not isTurretOccupiedByOther(cand, lpName, ctrlOcc) then
+						activeShipTurret = cand
+					end
+				end
+				if not activeShipTurret and list then
+					for i = 1, #list do
+						local e = list[i]
+						if e.isAA and not isTurretOccupiedByOther(e, lpName, ctrlOcc) then
+							activeShipTurret = e
+							break
+						end
+					end
+				end
+				if not activeShipTurret then
+					activeShipTurret = State.shipDriverMainTurret
+				end
+			end
+
+			local isAA
+			if activeShipTurret then
+				isAA = activeShipTurret.isAA
+			else
+				isAA = (gn >= 1)
+			end
 			if State.autoWeapon and not State.hasToolOverride then
 				local desiredIdx = isAA and 1 or 2
 				if State.weaponIndex ~= desiredIdx then
@@ -2721,13 +2944,15 @@ renderConn = RunService.RenderStepped:Connect(function()
 			end
 			if not State.hasToolOverride then
 				local liveLabel
-				if gn == 0 then
-					local tid = activeShipTurret and activeShipTurret.id or 0
+				local tid = activeShipTurret and activeShipTurret.id or 0
+				if not isAA then
 					liveLabel = (tid > 0)
 						and string.format("Main Gun #%d (%s)", tid, State.shipVehName or "Ship")
 						or string.format("Main Gun (%s)", State.shipVehName or "Ship")
 				else
-					liveLabel = string.format("AA Gun #%d (%s)", gn, State.shipVehName or "Ship")
+					liveLabel = (tid > 0)
+						and string.format("AA Gun #%d (%s)", tid, State.shipVehName or "Ship")
+						or string.format("AA Gun (%s)", State.shipVehName or "Ship")
 				end
 				if State.currentSeatName ~= liveLabel then
 					State.currentSeatName = liveLabel
