@@ -1,3 +1,4 @@
+---LEFTARROW Toggles CCIP & Gun Pip.
 if type(_G.NavWarfareStop) == "function" then
 	pcall(_G.NavWarfareStop)
 end
